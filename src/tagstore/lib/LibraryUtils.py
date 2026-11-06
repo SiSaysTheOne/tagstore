@@ -198,7 +198,7 @@ class TagGraph:
     #     """Add all tags and edges from another TagGraph into this one."""
     #     for all t in tags in other from roots down:
     #         if t into self is clean, kill t
-    #         else copy t
+    #         else create t
     #     update self
     #     return self.dirtyTags()
 
