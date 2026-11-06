@@ -13,6 +13,8 @@ dependencies = [
     "botocore",
     "python-dotenv",
     "tagstudio",
+    "rustworkx~=0.18",
+    "more-itertools~=10.0",
     "fastapi",
     "uvicorn[standard]",
     "pydantic-settings",

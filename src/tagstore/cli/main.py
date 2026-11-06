@@ -1,10 +1,11 @@
 import hashlib
 import shutil
 from pathlib import Path
-from tagstore.lib.LibraryUtils import LibUtils
+from tagstore.lib.LibraryUtils import LibUtils, TagGraph
 from tagstore.lib.FileSystemUtils import FileSystemUtils
 from tagstore.lib import B2S3Utils
 from tagstudio.core.library.alchemy.library import Library
+from tagstudio.core.constants import RESERVED_TAG_END
 
 from botocore.exceptions import BotoCoreError, ClientError
 import click
@@ -16,7 +17,6 @@ class ExceptionHandlingGroup(click.Group):
         try:
             return super().invoke(ctx)
         except (click.exceptions.Exit, click.Abort, click.ClickException):
-            # Normal exit / Ctrl-C sentinels / usage errors - let click handle them.
             raise
         except Exception as e:
             click.echo(f"Error: {e}", err=True)
@@ -188,6 +188,67 @@ def copyFilesToLibrary(library_dir: str, files_dir: str, delete_source: bool) ->
     if(lib_hash_initial == lib_hash_final):
         print("Library operations were probably idempotent.")
 
+@cli.command()
+@click.argument("library-dir", type=EXISTING_DIR)
+@click.argument("tag_id", type=int)
+@click.option(
+    "--delete-all-children",
+    is_flag=True,
+    default=False,
+    help="Delete all tags and entries that are children of the target tag",
+)
+def removeTagFromLibrary(library_dir: str, tag_id: int) -> None:
+    """Remove a tag from the library and all of its entries."""
+    library_dir = Path(library_dir)
+    if(not (library_dir / ".TagStudio" / "ts_library.sqlite").is_file()):
+        raise FileNotFoundError(f"Not a TagStudio library (no .TagStudio/ts_library.sqlite): {library_dir}")
+    if(tag_id <= RESERVED_TAG_END):
+        raise ValueError(f"Tag ID {tag_id} is a built-in tag and cannot be removed.")
+
+    lib = Library()
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
+
+        tag = lib.get_tag(tag_id)
+        if tag is None:
+            raise ValueError(f"Tag with ID {tag_id} does not exist in the library.")
+
+        # Also removes the tag from every entry, and drops its aliases and parent/child links
+        if not lib.remove_tag(tag_id):
+            raise RuntimeError(f"Failed to remove tag '{tag.name}' (ID {tag_id}).")
+    finally:
+        lib.close()
+
+    click.echo(f"OK: removed tag '{tag.name}' (ID {tag_id}) from the library and all its entries.")
+
+@cli.command()
+@click.argument("library-dir", type=EXISTING_DIR)
+@click.argument("output", type=NonEmptyPath(dir_okay=False, resolve_path=True))
+def drawTagGraph(library_dir: str, output: str) -> None:
+    """Render LIBRARY_DIR's tag graph to OUTPUT with Graphviz (format from the suffix, e.g. .svg, .png)."""
+    library_dir = Path(library_dir)
+    output = Path(output)
+    if(not (library_dir / ".TagStudio" / "ts_library.sqlite").is_file()):
+        raise FileNotFoundError(f"Not a TagStudio library (no .TagStudio/ts_library.sqlite): {library_dir}")
+    if(shutil.which("dot") is None):
+        raise FileNotFoundError("Graphviz is not installed (no 'dot' command on PATH).")
+
+    lib = Library()
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
+        graph = TagGraph.from_library(lib)
+    finally:
+        lib.close()
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    graph.draw(output)
+    click.echo(f"OK: drew {len(graph.get_tagIds())} tag(s) from '{library_dir}' to '{output}'")
+
+
 # TODO: Declare as a local filesystem operation
 @cli.command()
 @click.argument("host-library", type=EXISTING_DIR)
@@ -216,6 +277,7 @@ def mergeLibraries(host_library: str, target_library: str, delete_target: bool) 
 
     host = Library()
     target = Library()
+    # TODO: Reduce indentation by creating more helper methods
     try:
         for lib, library_dir in ((host, host_dir), (target, target_dir)):
             status = lib.open_library(library_dir)
