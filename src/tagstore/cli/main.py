@@ -1,7 +1,7 @@
 import hashlib
 import shutil
 from pathlib import Path
-from tagstore.lib.LibraryUtils import LibUtils, TagGraph
+from tagstore.lib.LibraryUtils import LibUtils, TagGraph, MergeResult
 from tagstore.lib.FileSystemUtils import FileSystemUtils
 from tagstore.lib import B2S3Utils
 from tagstudio.core.library.alchemy.library import Library
@@ -164,14 +164,17 @@ def copyFilesToLibrary(library_dir: str, files_dir: str, delete_source: bool) ->
 
     lib_hash_initial = FileSystemUtils.hash_file(library_dir / ".TagStudio" / "ts_library.sqlite")
 
-    LibUtils.add_all_files_to_library(lib)
+    LibUtils.add_untracked_files(lib)
 
-    LibUtils.flatten_library(lib)
+    # Built once and kept current by the calls below, so it is not rebuilt for every file
+    tagGraph = TagGraph.from_library(lib)
+
+    LibUtils.flatten_library(tagGraph)
 
     for file in files_dir.rglob("*"):
         # NOTE: This does not upload metadata files from other libraries
         if file.is_file() and ".TagStudio" not in file.parts:
-            lib_file = LibUtils.upload_file(lib, files_dir, file)
+            lib_file = LibUtils.upload_file(tagGraph, files_dir, file)
             FileSystemUtils.validate_file(file, lib_file)
             if delete_source:
                 file.unlink(missing_ok=True)
@@ -277,32 +280,31 @@ def mergeLibraries(host_library: str, target_library: str, delete_target: bool) 
 
     host = Library()
     target = Library()
-    # TODO: Reduce indentation by creating more helper methods
+
     try:
         for lib, library_dir in ((host, host_dir), (target, target_dir)):
             status = lib.open_library(library_dir)
             if not status.success:
                 raise RuntimeError(f"Failed to open library {library_dir}: {status.message}")
 
-        copied, deduplicated, missing = LibUtils.merge_library(host, target)
+        mergeResult: MergeResult = LibUtils.merge_library(host, target)
     finally:
         host.close()
         target.close()
 
     click.echo(
-        f"OK: merged '{target_dir}' into '{host_dir}': {len(copied)} copied, "
-        f"{len(deduplicated)} already present, {len(missing)} missing on disk"
+        f"OK: merged '{target_dir}' into '{host_dir}': {len(mergeResult.copied)} copied, "
+        f"{len(mergeResult.deduplicated)} already present, {len(mergeResult.missing)} missing on disk"
     )
 
     if not delete_target:
         return
-    if missing:
+    if mergeResult.missing:
         raise RuntimeError(
-            f"Not deleting target: {len(missing)} entr{'y' if len(missing) == 1 else 'ies'} had no file on disk, "
-            f"so their tags and fields would be lost. Fix or remove them in '{target_dir}' first."
+            f"Not deleting target: {len(mergeResult.missing)} entries had no file on disk, so their tags and fields would be lost. Fix or remove them in '{target_dir}' first."
         )
 
-    for file in copied + deduplicated:
+    for file in mergeResult.copied + mergeResult.deduplicated:
         file.unlink()
     shutil.rmtree(target_dir / ".TagStudio")
     FileSystemUtils.remove_empty_directories(target_dir)

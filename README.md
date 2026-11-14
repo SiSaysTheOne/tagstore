@@ -12,3 +12,10 @@ Effects of this dogma
     - Structures without a root are not necessarily unique
 - A directory structure is converted into a tag structure with a single root
 
+## Staging
+
+Is it possible for a TagGraph to become out of sync with its library? Certainly. This is why I should set up strict operating procedures for how the Graph is created, updated, operated on, and destroyed.
+- It is only ever initialized from a library. That library is kept as an internal property.
+- Whenever a method creates a TagGraph, it should not update that graph's library until all operations are complete.
+    - There should be an update() method to refresh the graph with the new library.
+- 

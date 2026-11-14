@@ -1,7 +1,7 @@
 from pathlib import Path
+from dataclasses import dataclass, field
 import filecmp
 import shutil
-from turtle import update
 import rustworkx as rx
 from rustworkx.visualization import graphviz_draw
 import b2sdk.v2 as b2
@@ -14,6 +14,9 @@ from tagstudio.core.constants import RESERVED_TAG_END
 from datetime import datetime as dt
 from tagstudio.core.library.alchemy.models import Entry
 import more_itertools
+from sqlalchemy import select, update as sql_update
+from sqlalchemy.orm import Session
+from tagstudio.core.library.alchemy.joins import TagEntry
 
 # TODO: Add a mode to that applies tags as a set rather than a lineage (Squash)
 
@@ -21,6 +24,24 @@ import more_itertools
 
 # TODO: Standardize nomenclature for "host" vs "target" vs "source" libraries. The current code is inconsistent and confusing.
 # TODO: Separate terms for graph and tagGraph.
+
+# TODO: Create a methods section just for operations that require SQL calls
+
+@dataclass
+class DirtyTags:
+    """Uniqueness violations in a TagGraph, as the arguments unionChildren/unionParents take."""
+    children: set[tuple[int, str]] = field(default_factory=set) # (parent id, name shared by several of its children)
+    parents: set[tuple[int, str]] = field(default_factory=set) # (child id, name shared by several of its parents)
+    roots: set[str] = field(default_factory=set) # names shared by several roots; no union can merge these
+
+    def is_clean(self) -> bool:
+        return not (self.children or self.parents or self.roots)
+
+@dataclass
+class MergeResult:
+    copied: list[Path] = field(default_factory=list)
+    deduplicated: list[Path] = field(default_factory=list)
+    missing: list[Path] = field(default_factory=list)
 
 class TagGraph:
     """
@@ -31,14 +52,15 @@ class TagGraph:
     """
 
     def __init__(self) -> None:
-        # Node data is the Tag itself
-        self.graph: rx.PyDiGraph = rx.PyDiGraph(multigraph=False)
-        self.map_ids: dict[int, int] = {} # maps TagGraph IDs to PyDiGraph node IDs
+        self.lib: Library | None = None # The source of truth
+        self.graph: rx.PyDiGraph = rx.PyDiGraph(multigraph=False) # PyDiGraph used for graph operations on the library
+        self.idMap_libToGraph: dict[int, int] = {} # maps library tag IDs to PyDiGraph node IDs
         self.reserved_parents: dict[int, set[int]] = {} # maps TagGraph IDs to their reserved tag parents
 
     @staticmethod
     def from_library(lib: Library) -> "TagGraph":
         tagGraph = TagGraph()
+        tagGraph.lib = lib
         tags: list[Tag] = []
         for tag in lib.tags:
             if tag.id > RESERVED_TAG_END:
@@ -50,11 +72,47 @@ class TagGraph:
                 tagGraph.add_edge(parent.id, tag.id)
         return tagGraph
 
+    # Static methods
+
+    @staticmethod
+    def _get_sharedProperties(tags: list[Tag]) -> dict:
+        """Properties every tag agrees on; raises ValueError naming any they disagree on."""
+        properties: dict = {}
+        conflicts: list[str] = []
+        for property_name in ("shorthand", "icon", "color_namespace", "color_slug", "is_category", "is_hidden"):
+            values: set = set()
+            for tag in tags:
+                values.add(getattr(tag, property_name))
+            if len(values) > 1:
+                conflicts.append(property_name)
+            else:
+                properties[property_name] = values.pop()
+        if conflicts:
+            raise ValueError(f"Cannot union tags named '{tags[0].name}': they disagree on {', '.join(conflicts)}")
+        return properties
+
+    # Getters that assume a clean graph
+
+    def get_rootByName(self, name: str) -> int | None:
+        matches = self._get_rootsByName(name)
+        return more_itertools.only(matches, too_long=ValueError(f"Several root tags are named '{name}'"))
+
+    def get_childByName(self, parent_id: int, name: str) -> int | None:
+        matches = self._get_childrenByName(parent_id, name)
+        return more_itertools.only(matches, too_long=ValueError(f"Tag {parent_id} has several children named '{name}'"))
+
+    # Getters that can operate on a dirty graph
+
+    def get_library(self) -> Library:
+        if self.lib is None:
+            raise RuntimeError("This TagGraph is not backed by a library; build it with TagGraph.from_library()")
+        return self.lib
+
     def get_tag(self, tag_id: int) -> Tag:
-        return self.graph[self.map_ids[tag_id]]
+        return self.graph[self.idMap_libToGraph[tag_id]]
 
     def get_tagIds(self) -> list[int]:
-        return list(self.map_ids)
+        return list(self.idMap_libToGraph.keys())
 
     def get_roots(self) -> list[int]:
         roots: list[int] = []
@@ -63,62 +121,106 @@ class TagGraph:
                 roots.append(self.graph[node].id)
         return roots
 
-    def get_rootByName(self, name: str) -> int | None:
+    def _get_rootsByName(self, name: str) -> list[int]:
         matches: list[int] = []
         for tag_id in self.get_roots():
             if self.get_tag(tag_id).name == name:
                 matches.append(tag_id)
-        return more_itertools.only(matches, too_long=ValueError(f"Several root tags are named '{name}'"))
+        return matches
 
-    def get_childByName(self, parent_id: int, name: str) -> int | None:
+    def _get_childrenByName(self, parent_id: int, name: str) -> list[int]:
         matches: list[int] = []
         for tag_id in self.get_children(parent_id):
             if self.get_tag(tag_id).name == name:
                 matches.append(tag_id)
-        return more_itertools.only(matches, too_long=ValueError(f"Tag {parent_id} has several children named '{name}'"))
+        return matches
+
+    def _get_parentsByName(self, child_id: int, name: str) -> list[int]:
+        matches: list[int] = []
+        for tag_id in self.get_parents(child_id):
+            if self.get_tag(tag_id).name == name:
+                matches.append(tag_id)
+        return matches
+
+    def get_parents(self, tag_id: int) -> list[int]:
+        parents: list[int] = []
+        graph_id: int = self.idMap_libToGraph[tag_id]
+        for node in self.graph.predecessor_indices(graph_id):
+            parents.append(self.graph[node].id)
+        return parents
+
+    def get_children(self, tag_id: int) -> list[int]:
+        children: list[int] = []
+        graph_id: int = self.idMap_libToGraph[tag_id]
+        for node in self.graph.successor_indices(graph_id):
+            children.append(self.graph[node].id)
+        return children
+
+    def get_dirtyTags(self) -> DirtyTags:
+        """List every place this graph violates parent-, child-, or root-uniqueness."""
+        dirty = DirtyTags()
+        for tag_id in self.get_tagIds():
+            for name in self._get_repeatedNames(self.get_children(tag_id)):
+                dirty.children.add((tag_id, name))
+            for name in self._get_repeatedNames(self.get_parents(tag_id)):
+                dirty.parents.add((tag_id, name))
+        dirty.roots = self._get_repeatedNames(self.get_roots())
+        return dirty
+
+    def _get_repeatedNames(self, tag_ids: list[int]) -> set[str]:
+        seen: set[str] = set()
+        repeated: set[str] = set()
+        for tag_id in tag_ids:
+            name = self.get_tag(tag_id).name
+            if name in seen: 
+                repeated.add(name)
+            else: 
+                seen.add(name)
+        return repeated
+
+    # TODO: Is this considered a getter as well?
+
+    def _has_mapped_parent(self, tag_id: int, idMap_selfToHost: dict[int, int]) -> bool:
+        for parent_id in self.get_parents(tag_id):
+            if parent_id in idMap_selfToHost:
+                return True
+        return False
+
+    # Graph operations
 
     def add_tag(self, tag: Tag) -> None:
-        if tag.id in self.map_ids:
+        if tag.id in self.idMap_libToGraph:
             return
-        self.map_ids[tag.id] = self.graph.add_node(tag)
+        self.idMap_libToGraph[tag.id] = self.graph.add_node(tag)
         self.reserved_parents[tag.id] = set()
 
     def add_edge(self, parent_id: int, child_id: int) -> None:
         if parent_id <= RESERVED_TAG_END:
             self.reserved_parents[child_id].add(parent_id)
         else:
-            self.graph.add_edge(self.map_ids[parent_id], self.map_ids[child_id], None)
+            self.graph.add_edge(self.idMap_libToGraph[parent_id], self.idMap_libToGraph[child_id], None)
 
     def has_edge(self, parent_id: int, child_id: int) -> bool:
         if parent_id <= RESERVED_TAG_END:
             return parent_id in self.reserved_parents[child_id]
-        return self.graph.has_edge(self.map_ids[parent_id], self.map_ids[child_id])
-
-    def get_parents(self, tag_id: int) -> list[int]:
-        parents: list[int] = []
-        for node in self.graph.predecessor_indices(self.map_ids[tag_id]):
-            parents.append(self.graph[node].id)
-        return parents
-
-    def get_children(self, tag_id: int) -> list[int]:
-        children: list[int] = []
-        for node in self.graph.successor_indices(self.map_ids[tag_id]):
-            children.append(self.graph[node].id)
-        return children
-
+        return self.graph.has_edge(self.idMap_libToGraph[parent_id], self.idMap_libToGraph[child_id])
+    
     def get_components(self) -> list["TagGraph"]:
         """Split into weakly-connected subgraphs."""
         graphs: list[TagGraph] = []
         for nodes in rx.weakly_connected_components(self.graph):
             graph = TagGraph()
-            # subgraph() renumbers nodes, so rebuild map_ids from the Tags it carries
+            graph.lib = self.lib
+            # subgraph() renumbers nodes, so rebuild idMap_libToGraph from the Tags it carries
             graph.graph = self.graph.subgraph(list(nodes))
             for node in graph.graph.node_indices():
                 tag_id = graph.graph[node].id
-                graph.map_ids[tag_id] = node
+                graph.idMap_libToGraph[tag_id] = node
                 graph.reserved_parents[tag_id] = set(self.reserved_parents[tag_id])
             graphs.append(graph)
         return graphs
+
+    # visualization
 
     def draw(self, path: Path) -> None:
         """Render the graph to an image with Graphviz; the format follows the file suffix."""
@@ -132,29 +234,42 @@ class TagGraph:
             image_type=path.suffix.lstrip(".") or None,
         )
 
-    def map_to(self, host: Library, host_graph: "TagGraph", source: Library) -> dict[int, int]:
+    # unsorted
+
+    def copyAllFromMap(self, other: "TagGraph", idMap_otherToSelf: dict[int, int]) -> None:
+        pass
+
+    def copyAllFromList(self, other: "TagGraph", idList_other: list[int]) -> None:
+        pass
+
+    # two-graph methods
+
+    def map_to(self, other: "TagGraph", strict: bool = True) -> dict[int, int]:
         """
-        Map every tag of this graph to a host tag id, creating host tags as needed.
+        Map every tag of `other` to a tag id in this graph, creating tags in as needed. 
+        
+        Tags are kept updated gradually in `self.graph` and then written all at once at the end to `self.lib`.
+
+        Returns the map from other's tag ids to this graph's tag ids.
 
         For each weakly-connected tag graph with a root tag, as many of the tags from the root-down are mapped to the host library.
         If a child already exists under a previously mapped parent, it is mapped to that existing tag. If a child does not exist under the mapped parent, it is created in the host library and mapped to that new tag.
 
-        If a tag graph does not have a root tag, its tags are duplicated into the host library without any attempt to map to the host tags.
+        Tags that cannot be reached from a root (e.g. a cycle with no root above it) are duplicated into the host library without any attempt to map to the host tags.
 
-        Tags that cannot be reached from a root (e.g. a cycle with no root above it) are also duplicated.
-        host_graph is updated with every created tag and link.
+        strict: raise ValueError when a tag matches several tags here. Otherwise such a tag is created, leaving this graph dirty.
         """
-        tag_map: dict[int, int] = {}
+        idMap_otherToSelf: dict[int, int] = {}
 
         reachable: set[int] = set()
-        for root_id in self.get_roots():
+        for root_id in other.get_roots():
             reachable.add(root_id)
-            for node in rx.descendants(self.graph, self.map_ids[root_id]):
-                reachable.add(self.graph[node].id)
+            for node in rx.descendants(other.graph, other.idMap_libToGraph[root_id]):
+                reachable.add(other.graph[node].id)
 
 
         # Collapse SCC into nodes, then use topological ordering to search roots and parents first
-        condensed = rx.condensation(self.graph)
+        condensed = rx.condensation(other.graph)
         for component in rx.topological_sort(condensed):
             members: set[int] = set()
             for tag in condensed[component]:
@@ -167,110 +282,199 @@ class TagGraph:
             if len(members) == 1: queue = list(members)
             else:
                 for tag_id in members:
-                    if self._has_mapped_parent(tag_id, tag_map):
+                    if other._has_mapped_parent(tag_id, idMap_otherToSelf):
                         queue.append(tag_id)
             queued = set(queue)
             while queue:
                 tag_id = queue.pop(0)
-                self._map_tag(host, host_graph, source, tag_id, tag_map)
-                for child_id in self.get_children(tag_id):
+                self._map_tag(other, tag_id, idMap_otherToSelf, strict)
+                for child_id in other.get_children(tag_id):
                     if child_id in members and child_id not in queued:
                         queued.add(child_id)
                         queue.append(child_id)
 
         unreachable: list[int] = []
-        for tag_id in self.get_tagIds():
-            if tag_id not in tag_map:
+        for tag_id in other.get_tagIds():
+            if tag_id not in idMap_otherToSelf:
                 unreachable.append(tag_id)
         for tag_id in unreachable:
-            tag_map[tag_id] = self._copy_tag(host, host_graph, source, tag_id)
+            idMap_otherToSelf[tag_id] = self._copy_tag(other, tag_id)
         for tag_id in unreachable:
-            self._link_parents(host, host_graph, tag_id, tag_map)
+            self._link_parents(other, tag_id, idMap_otherToSelf)
 
         # Links to parents mapped after their child (cycles) are added now
-        for tag_id in self.get_tagIds():
-            self._link_parents(host, host_graph, tag_id, tag_map)
+        for tag_id in other.get_tagIds():
+            self._link_parents(other, tag_id, idMap_otherToSelf)
 
-        return tag_map
+        return idMap_otherToSelf
 
-    # TODO
-    # absorb(self, other: "TagGraph") -> None:
-    #     """Add all tags and edges from another TagGraph into this one."""
-    #     for all t in tags in other from roots down:
-    #         if t into self is clean, kill t
-    #         else create t
-    #     update self
-    #     return self.dirtyTags()
+    def absorb(self, other: "TagGraph") -> DirtyTags:
+        """
+        Add all tags and edges from another TagGraph into this one, writing them to this graph's library.
 
-    # TODO
-    # unionChildren(self, tag, name) -> None:
-    #     """combine all children of tag with the name `name` into a single child with aggregated properties (children, aliases)"""
-    #     childrenChildren = []
-    #     for all c in children(tag) where c.name == name:
-    #         childrenChildren += children(c)
-    #         deleteTag(c)
-    #     newChild = add_child(tag, name, childrenChildren)
+        Tags are walked root-down. A tag that matches exactly one tag here is merged into it; any other tag
+        (no match, or several) is created. Uniqueness is not enforced, so the result may be dirty.
+        Returns the uniqueness violations left behind, for unionChildren/unionParents to clean up.
+        """
+        for component in other.get_components():
+            self.map_to(component, strict=False)
+        return self.get_dirtyTags()
 
-    # TODO
-    # unionParents(self, tag, name) -> None:
-    #     """combine all parents of tag with the name `name` into a single parent with aggregated properties (parents, children, aliases)"""
-    #     parentsParents = []
-    #     parentsChildren = []
-    #     for all p in parents(tag) where p.name == name:
-    #         parentsParents += parents(p)
-    #         parentsChildren += children(p)
-    #         deleteTag(p)
-    #     newParent = add_parent(tag, name, parentsParents, parentsChildren)
+    # tag merging methods
 
-    def _has_mapped_parent(self, tag_id: int, tag_map: dict[int, int]) -> bool:
-        for parent_id in self.get_parents(tag_id):
-            if parent_id in tag_map:
-                return True
-        return False
+    def unionChildren(self, tag_id: int, name: str) -> int | None:
+        """
+        Combine all children of tag_id named `name` into a single new child, in this graph and its library.
+        Returns the new child's id, or None when fewer than two children have that name.
+        """
+        duplicates = self._get_childrenByName(tag_id, name)
+        if len(duplicates) < 2:
+            return None
+        return self._union(duplicates)
 
-    def _map_tag(self, host: Library, host_graph: "TagGraph", source: Library, tag_id: int, tag_map: dict[int, int]) -> None:
-        name = self.get_tag(tag_id).name
+    def unionParents(self, tag_id: int, name: str) -> int | None:
+        """
+        Combine all parents of tag_id named `name` into a single new parent, in this graph and its library.
+        Returns the new parent's id, or None when fewer than two parents have that name.
+        """
+        duplicates = self._get_parentsByName(tag_id, name)
+        if len(duplicates) < 2:
+            return None
+        return self._union(duplicates)
+
+    def _union(self, tag_ids: list[int]) -> int:
+        """
+        Replace tag_ids with one new tag that has all of their parents, children, aliases, and entries.
+        Other properties (shorthand, icon, color, flags) carry over only when every tag agrees on them.
+        """
+        lib = self.get_library()
+
+        # Fetch Tags from the library to get all metadata (aliases)
+        tags: list[Tag] = []
+        for tag_id in tag_ids:
+            tag = lib.get_tag(tag_id)
+            if tag is None:
+                raise RuntimeError(f"Tag {tag_id} is in the graph but not in its library")
+            tags.append(tag)
+        properties = self._get_sharedProperties(tags)
+
+        # Fetch all parents, children, and aliases
+        parent_ids: set[int] = set()
+        child_ids: set[int] = set()
+        alias_names: set[str] = set()
+        for tag in tags:
+            parent_ids.update(self.get_parents(tag.id))
+            parent_ids.update(self.reserved_parents[tag.id])
+            child_ids.update(self.get_children(tag.id))
+            for alias in tag.aliases:
+                alias_names.add(alias.name)
+        # Links between the merged tags themselves would become a self-link
+        parent_ids -= set(tag_ids)
+        child_ids -= set(tag_ids)
+
+        # Add the new tag and update the graph and library
+        new_tag = lib.add_tag(Tag(name=tags[0].name, **properties))
+        if new_tag is None:
+            raise RuntimeError(f"Failed to create tag '{tags[0].name}'")
+        self.add_tag(new_tag)
+        for parent_id in parent_ids:
+            if lib.add_parent_tag(parent_id, new_tag.id):
+                self.add_edge(parent_id, new_tag.id)
+        for child_id in child_ids:
+            if lib.add_parent_tag(new_tag.id, child_id):
+                self.add_edge(new_tag.id, child_id)
+        for alias_name in alias_names:
+            lib.add_alias(alias_name, new_tag.id)
+
+        # Update the merged tag's disambiguation_id to point at the new tag, and copy all entries from the merged tags onto the new tag
+        entry_ids: set[int]
+        with Session(lib.engine) as session:
+            entry_ids = set(session.scalars(select(TagEntry.entry_id).where(TagEntry.tag_id.in_(tag_ids))))
+            # Tags disambiguated by a merged tag point at the new one instead
+            session.execute(sql_update(Tag).where(Tag.disambiguation_id.in_(tag_ids)).values(disambiguation_id=new_tag.id))
+            session.commit()
+        if entry_ids:
+            lib.add_tags_to_entries(entry_ids=list(entry_ids), tag_ids=new_tag.id)
+
+        for tag_id in tag_ids:
+            if not lib.remove_tag(tag_id):
+                raise RuntimeError(f"Failed to remove tag {tag_id} after merging it into tag {new_tag.id}")
+            self.graph.remove_node(self.idMap_libToGraph.pop(tag_id))
+            del self.reserved_parents[tag_id]
+
+        print(f"merged {len(tag_ids)} tags named '{new_tag.name}' into tag {new_tag.id}")
+        return new_tag.id
+
+
+
+    def _map_tag(self, other: "TagGraph", tag_id: int, idMap_otherToSelf: dict[int, int], strict: bool = True) -> None:
+        """Map other's tag `tag_id` to a tag here, matching under its already mapped parents or creating it."""
+        name = other.get_tag(tag_id).name
         mapped_parents: list[int] = []
-        for parent_id in self.get_parents(tag_id):
-            if parent_id in tag_map:
-                mapped_parents.append(tag_map[parent_id])
+        for parent_id in other.get_parents(tag_id):
+            if parent_id in idMap_otherToSelf:
+                mapped_parents.append(idMap_otherToSelf[parent_id])
 
+        # Parents can share one child, so only distinct tags here count as separate matches
+        matches: set[int] = set()
         if mapped_parents:
-            # Parents can share one child, so only distinct host tags count as separate matches
-            matches: set[int] = set()
-            for host_parent_id in mapped_parents:
-                host_child_id = host_graph.get_childByName(host_parent_id, name)
-                if host_child_id is not None:
-                    matches.add(host_child_id)
-            match = more_itertools.only(matches, too_long=ValueError(f"Tag '{name}' matches several host tags under its parents"))
+            for self_parent_id in mapped_parents:
+                matches.update(self._get_childrenByName(self_parent_id, name))
         else:
-            match = host_graph.get_rootByName(name)
+            matches.update(self._get_rootsByName(name))
 
-        if match is not None: tag_map[tag_id] = match
-        else: tag_map[tag_id] = self._copy_tag(host, host_graph, source, tag_id)
+        # TODO: Does this handle PUP and CUP?
+        # A tag sharing its name with a sibling (or another root) in other is ambiguous too:
+        # otherwise the first one would be created and the rest would merge into it
+        other_ambiguous = False
+        if other.get_parents(tag_id):
+            for parent_id in other.get_parents(tag_id):
+                if len(other._get_childrenByName(parent_id, name)) > 1:
+                    other_ambiguous = True
+        elif len(other._get_rootsByName(name)) > 1:
+            other_ambiguous = True
+
+        if other_ambiguous and strict:
+            raise ValueError(f"Tag '{name}' shares its name with a sibling or another root in the library being merged")
+        if other_ambiguous:
+            match = None
+        elif strict:
+            match = more_itertools.only(matches, too_long=ValueError(f"Tag '{name}' matches several host tags"))
+        elif len(matches) == 1:
+            match = more_itertools.one(matches)
+        else:
+            # Ambiguous: create the tag rather than pick one
+            match = None
+
+        if match is not None: idMap_otherToSelf[tag_id] = match
+        else: idMap_otherToSelf[tag_id] = self._copy_tag(other, tag_id)
 
         # Link before mapping children so siblings can match against this tag
-        self._link_parents(host, host_graph, tag_id, tag_map)
+        self._link_parents(other, tag_id, idMap_otherToSelf)
 
-    def _link_parents(self, host: Library, host_graph: "TagGraph", tag_id: int, tag_map: dict[int, int]) -> None:
-        host_id = tag_map[tag_id]
-        host_parent_ids: list[int] = []
-        for parent_id in self.get_parents(tag_id):
-            if parent_id in tag_map:
-                host_parent_ids.append(tag_map[parent_id])
-        host_parent_ids.extend(self.reserved_parents[tag_id])
+    def _link_parents(self, other: "TagGraph", tag_id: int, idMap_otherToSelf: dict[int, int]) -> None:
+        """Give the tag here that other's `tag_id` maps to every mapped parent (and built-in parent) it has in other."""
+        lib = self.get_library()
+        self_id = idMap_otherToSelf[tag_id]
+        self_parent_ids: list[int] = []
+        for parent_id in other.get_parents(tag_id):
+            if parent_id in idMap_otherToSelf:
+                self_parent_ids.append(idMap_otherToSelf[parent_id])
+        self_parent_ids.extend(other.reserved_parents[tag_id])
 
-        for host_parent_id in host_parent_ids:
-            if host_parent_id == host_id or host_graph.has_edge(host_parent_id, host_id):
+        for self_parent_id in self_parent_ids:
+            if self_parent_id == self_id or self.has_edge(self_parent_id, self_id):
                 continue
-            if host.add_parent_tag(host_parent_id, host_id):
-                host_graph.add_edge(host_parent_id, host_id)
+            if lib.add_parent_tag(self_parent_id, self_id):
+                self.add_edge(self_parent_id, self_id)
 
-    def _copy_tag(self, host: Library, host_graph: "TagGraph", source: Library, tag_id: int) -> int:
-        # source.tags does not load aliases, so fetch the full tag
-        tag = source.get_tag(tag_id) or self.get_tag(tag_id)
-        has_color = tag.color_slug is not None and host.get_tag_color(tag.color_slug, tag.color_namespace) is not None
-        new_tag = host.add_tag(Tag(
+    def _copy_tag(self, other: "TagGraph", tag_id: int) -> int:
+        """Create a copy of other's tag `tag_id` here and in this graph's library; returns the new tag's id."""
+        lib = self.get_library()
+        # other.lib.tags does not load aliases, so fetch the full tag
+        tag = other.get_library().get_tag(tag_id) or other.get_tag(tag_id)
+        has_color = tag.color_slug is not None and lib.get_tag_color(tag.color_slug, tag.color_namespace) is not None
+        new_tag = lib.add_tag(Tag(
             name=tag.name,
             shorthand=tag.shorthand,
             icon=tag.icon,
@@ -283,149 +487,62 @@ class TagGraph:
             raise RuntimeError(f"Failed to create tag '{tag.name}' in host library")
         # add_tag(aliases=...) inserts them before they have a tag id, so add them afterwards
         for alias in tag.aliases:
-            host.add_alias(alias.name, new_tag.id)
-        host_graph.add_tag(new_tag)
+            lib.add_alias(alias.name, new_tag.id)
+        self.add_tag(new_tag)
         print(f"created tag '{tag.name}' in host library")
         return new_tag.id
 
-class fs_driver_local:
-    # Implement local filesystem driver for uploading files to a local directory
+@dataclass
+class EntryFields:
+    entry_id: int = field(default_factory=int)
+    path: Path = field(default_factory=Path)
+    fields: set = field(default_factory=set)
 
-    def __init__(self, root_dir: Path) -> None:
-        self.root_dir = root_dir
 
-    def upload(self, local_path: Path, remote_path: str) -> None:
-        destination = self.root_dir / remote_path
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(local_path, destination)
-
-    def fetch_metadata(self) -> dict[str, dict]:
-        metadata = {}
-        for file in self.root_dir.rglob("*"):
-            if file.is_file():
-                metadata[file.relative_to(self.root_dir).as_posix()] = {
-                    "size": file.stat().st_size,
-                    "modified_time": file.stat().st_mtime,
-                }
-        return metadata
-
-class fs_driver_B2:
-    # Implement Backblaze B2 driver for uploading files to B2 cloud storage
-
-    def __init__(self, key_id: str, app_key: str, bucket_name: str) -> None:
-        self.key_id = key_id
-        self.app_key = app_key
-        self.bucket_name = bucket_name
-        self.bucket: b2.Bucket | None = None
-        self.metadata_cache: dict[str, b2.FileVersion] = {}
-
-    def auth(self) -> b2.Bucket:
-        info = b2.InMemoryAccountInfo()
-        api = b2.B2Api(info)
-        api.authorize_account("production", self.key_id, self.app_key)
-        self.bucket = api.get_bucket_by_name(self.bucket_name)
-        return self.bucket
-
-    def upload(self, local_path: Path, remote_path: str) -> None:
-        if self.bucket is None:
-            raise RuntimeError("Not authenticated; call auth() first.")
-
-        # TODO: Handle large files, retries, and progress reporting as needed.
-        self.bucket.upload_local_file(local_file=str(local_path), file_name=remote_path)
-
-    def fetch_metadata(self, force_refresh: bool = False) -> dict[str, b2.FileVersion]:
-        if self.bucket is None:
-            raise RuntimeError("Not authenticated; call auth() first.")
-
-        if self.metadata_cache and not force_refresh:
-            return self.metadata_cache
-
-        # TODO: Narrow this down to whatever metadata fields are actually needed downstream.
-        for file_version, _ in self.bucket.ls(latest_only=True):
-            self.metadata_cache[file_version.file_name] = file_version
-
-        return self.metadata_cache
-
-    # TODO Decide how you want the backup to work and what its responsibilities are
-
-    # Clones the .TagStore directory from the backup
-    # TODO def fetch_library
-
-# TODO: Convert to fs_driver_local
 class LibUtils:
-    tag_cache: dict[tuple[Library, str], Tag] = {}
 
     @staticmethod
-    def get_tag(lib: Library, name: str) -> Tag | None:
-        cached = LibUtils.tag_cache.get((lib, name))
-        if cached is not None:
-            return cached
-
-        tag = lib.get_tag_by_name(name)
-        if tag is not None:
-            LibUtils.tag_cache[(lib, name)] = tag
-            return tag
-
-        return None
-
-    @staticmethod
-    def create_tag(lib: Library, name: str, parent: Tag | None) -> Tag:
-        parent_ids = {parent.id} if parent is not None else set()
-        new_tag = lib.add_tag(Tag(name=name), parent_ids=parent_ids)
-        if new_tag is None:
-            raise RuntimeError(f"Failed to create tag '{name}'")
-        LibUtils.tag_cache[(lib, name)] = new_tag
-        return new_tag
-
-    # Tuple[0] = Tag, Tuple[1] = bool (True if created, False if already existed)
-    @staticmethod
-    def get_or_create_tag(lib: Library, name: str, parent: Tag | None) -> Tag:
-        cached = LibUtils.tag_cache.get((lib, name))
-        if cached is not None:
-            return cached
-    
-        tag = lib.get_tag_by_name(name)
-        if tag is not None:
-            LibUtils.tag_cache[(lib, name)] = tag
-            return tag
-
-        parent_ids = {parent.id} if parent is not None else set()
-        new_tag = lib.add_tag(Tag(name=name), parent_ids=parent_ids)
-        if new_tag is None:
-            raise RuntimeError(f"Failed to create tag '{name}'")
-        LibUtils.tag_cache[(lib, name)] = new_tag
-        return new_tag
-
-    @staticmethod
-    def tag_directory_hierarchy(lib: Library, path: Path, entry_id: int) -> None:
-        directory_topToBottom = list(path.parent.parts).__reversed__()
+    def add_directory_hierarchy(tagGraph: TagGraph, path: Path, entry_id: int) -> None:
+        lib = tagGraph.get_library()
+        directory_topToBottom = list(path.parent.parts)
         
         # Create a new tag for the top-level directory if it is not already a tag
         # For each subsequent directory, create a new tag if there is not a child tag with that name under the previous diretory's tag
         
-        parts = [part for part in directory_topToBottom if part not in (".", "")]
+        parts: list[str] = []
+        for part in directory_topToBottom:
+            if part not in (".", ""):
+                parts.append(part)
         print(f"tagging entry {entry_id} with path {path} with directory hierarchy: {parts}")
         if not parts:
             return
 
-        current_tag: Tag | None = LibUtils.get_or_create_tag(lib, parts[0], parent=None)  # Create the root tag if nonexistent
-        if current_tag is None:
-            raise RuntimeError(f"Failed to create or retrieve root tag '{parts[0]}' for entry {entry_id}")
+        current_id = tagGraph.get_rootByName(parts[0])  # Check if the root tag exists
+        if current_id is None:
+            root_tag = lib.add_tag(Tag(name=parts[0]))
+            if root_tag is None:
+                raise RuntimeError(f"Failed to create root tag '{parts[0]}' for entry {entry_id}")
+            tagGraph.add_tag(root_tag)
+            current_id = root_tag.id
+        # current_tag: Tag | None = LibUtils.get_or_create_tag(lib, parts[0], parent=None)  # Create the root tag if nonexistent
+        # if current_tag is None:
+            # raise RuntimeError(f"Failed to create or retrieve root tag '{parts[0]}' for entry {entry_id}")
 
         for part in parts[1:]:
+            child_id = tagGraph.get_childByName(current_id, part)
+            if child_id is None:
+                child_tag = lib.add_tag(Tag(name=part), parent_ids={current_id})
+                if child_tag is None:
+                    raise RuntimeError(f"Failed to create tag '{part}' for entry {entry_id}")
+                tagGraph.add_tag(child_tag)
+                tagGraph.add_edge(current_id, child_tag.id)
+                child_id = child_tag.id
+            current_id = child_id
 
-            if part in current_tag.children:
-                current_tag = current_tag.children[part]
-            else:
-                current_tag = LibUtils.create_tag(lib, part, current_tag) 
-
-            if current_tag is None:
-                raise RuntimeError(f"Current tag is None while processing part '{part}' for entry {entry_id}")
-
-        lib.add_tags_to_entries(entry_ids=entry_id, tag_ids=current_tag.id)
+        lib.add_tags_to_entries(entry_ids=entry_id, tag_ids=current_id)
 
     @staticmethod
-    def add_all_files_to_library(lib: Library) -> None:
+    def add_untracked_files(lib: Library) -> None:
         for file in lib.library_dir.rglob("*"):
             if file.is_file() and ".TagStudio" not in file.parts:
                 relative = file.relative_to(lib.library_dir)
@@ -438,8 +555,8 @@ class LibUtils:
                     )])
 
     @staticmethod
-    def upload_file(lib: Library, files_dir: Path, uploaded_file: Path) -> Path | None:
-    
+    def upload_file(tagGraph: TagGraph, files_dir: Path, uploaded_file: Path) -> Path | None:
+        lib = tagGraph.get_library()
         relative = uploaded_file.relative_to(files_dir)
 
         # Generate hash
@@ -457,7 +574,7 @@ class LibUtils:
             colliding_path = lib.library_dir / entry.path
             if colliding_path.exists() and filecmp.cmp(uploaded_file, colliding_path, shallow=False):
                 # If the bytestreams are identical, copy new tags onto the existing file and inform the user
-                LibUtils.tag_directory_hierarchy(lib, relative, entry.id)
+                LibUtils.add_directory_hierarchy(tagGraph, relative, entry.id)
                 print(f"{uploaded_file} duplicates existing entry {colliding_path}; merged tags instead of adding a new entry.")
                 return colliding_path
 
@@ -475,53 +592,60 @@ class LibUtils:
             fields=[],
             date_added=dt.now(),
         )])
-        lib.add_field_to_entries(
-            entry_ids=entry_ids,
-            field=TextField(name="file_hash", value=file_hash, is_multiline=False),
-        )
-        lib.add_field_to_entries(
-            entry_ids=entry_ids,
-            field=TextField(name="name", value=uploaded_file.stem, is_multiline=False),
-        )
-
-        file_time = get_time(uploaded_file.stem)        
+        fields: list[TextField] = [
+            TextField(name="file_hash", value=file_hash, is_multiline=False),
+            TextField(name="name", value=uploaded_file.stem, is_multiline=False),
+        ]
+        file_time = get_time(uploaded_file.stem)
         if file_time is not None:
-            lib.add_field_to_entries(
-                entry_ids=entry_ids,
-                field=TextField(name="filename_time", value=file_time, is_multiline=False),
-            )
+            fields.append(TextField(name="filename_time", value=file_time, is_multiline=False))
         else:
             print(f"Warning: Could not extract time from filename {uploaded_file.stem}")
+        for field in fields:
+            lib.add_field_to_entries(entry_ids=entry_ids, field=field)
 
         print(f"tagging file {uploaded_file} with tags based on its directory hierarchy")
-        LibUtils.tag_directory_hierarchy(lib, relative, entry_ids[0])
+        LibUtils.add_directory_hierarchy(tagGraph, relative, entry_ids[0])
         # Return the new path of the file in the library after moving it to the root
         return libFile_fullPath
 
+    # TODO: Determine what kind of library this should be run on. Libraries already processed? What about those that have gone out-of-sync? What's the workflow here supposed to be?
     @staticmethod
-    def flatten_library(lib: Library) -> None:
-        LibUtils.tag_cache.clear()
+    def flatten_library(tagGraph: TagGraph) -> None:
+        lib = tagGraph.get_library()
         for entry in lib.all_entries():
-            if any(field.name == "filename_time" for field in entry.fields):
+            entry_full_path = lib.library_dir / entry.path
+            is_flat = entry_full_path.parent == lib.library_dir
+
+            # If the entry is already flat, skip it.
+            if (
+                is_flat
+                and any(field.name == "filename_time" for field in entry.fields)
+                and any(field.name == "file_hash" for field in entry.fields)
+            ):
                 continue
 
-            entry_full_path = lib.library_dir / entry.path
             if not entry_full_path.exists():
                 print(f"Entry path does not exist: {entry_full_path}")
                 continue
             
             file_time = get_time(entry.path.stem)
-            
-            if file_time is not None:
-                lib.add_field_to_entries(
-                    entry_ids=entry.id,
-                    field=TextField(name="filename_time", value=file_time, is_multiline=False),
-                )
 
-            if entry.path.parent == Path(".") and file_time is None:
+            # Create default fields; the name keeps the original stem since the file is renamed below
+            fields: list[TextField] = []
+            if not any(field.name == "file_hash" for field in entry.fields):
+                fields.append(TextField(name="file_hash", value=FileSystemUtils.hash_file(entry_full_path), is_multiline=False))
+            if not any(field.name == "name" for field in entry.fields):
+                fields.append(TextField(name="name", value=entry.path.stem, is_multiline=False))
+            if file_time is not None and not any(field.name == "filename_time" for field in entry.fields):
+                fields.append(TextField(name="filename_time", value=file_time, is_multiline=False))
+            for field in fields:
+                lib.add_field_to_entries(entry_ids=entry.id, field=field)
+
+            if is_flat and file_time is None:
                 new_path = entry.path
             else:
-                LibUtils.tag_directory_hierarchy(lib, entry.path, entry.id)
+                LibUtils.add_directory_hierarchy(tagGraph, entry.path, entry.id)
                 new_path = FileSystemUtils.find_new_path(lib.library_dir, entry.path.suffix)
                 dest_path = Path(shutil.move(entry_full_path, lib.library_dir / new_path))
                 if dest_path != lib.library_dir / new_path:
@@ -531,68 +655,68 @@ class LibUtils:
             lib.update_entry_path(entry.id, new_path)
 
     @staticmethod
-    def merge_library(host: Library, target: Library) -> tuple[list[Path], list[Path], list[Path]]:
+    def merge_library(host: Library, target: Library) -> MergeResult:
         """
         Copy every target entry (file, fields, tags) into host. This operation is idempotent for rooted tag graphs.
 
         Files already in host (same hash and bytes) are not copied again; the target's fields and tags are duplicated onto the existing entry instead.
-        
-        Returns (copied, deduplicated, missing) lists of target file paths.
         """
-        LibUtils.tag_cache.clear()
-        host_graph = TagGraph.from_library(host)
-        # Built-in tags (Archived, Favorite, Meta, ...) have the same ids in every library
-        # TODO: Does the tag_map include parents?
-        tag_map: dict[int, int] = {tag.id: tag.id for tag in target.tags if tag.id <= RESERVED_TAG_END}
-        for component in TagGraph.from_library(target).get_components():
-            tag_map |= component.map_to(host, host_graph, target)
+        mg: MergeResult = MergeResult()
 
-        # file_hash -> every (host entry id, host path, fields already on that entry) with that hash.
-        # Distinct files can share a hash, so each candidate is compared byte-for-byte.
-        host_hashes: dict[str, list[tuple[int, Path, set]]] = {}
+        host_graph = TagGraph.from_library(host)
+        # Filter out built-in tags
+        idMap_targetToHost: dict[int, int] = {tag.id: tag.id for tag in target.tags if tag.id <= RESERVED_TAG_END}
+        for component in TagGraph.from_library(target).get_components():
+            idMap_targetToHost |= host_graph.map_to(component)
+
+        # Create a map of all known hashes and their entries in the host library for detecting duplicates from  the target library
+        map_hashToFields: dict[str, list[EntryFields]] = {}
         for entry in host.all_entries(with_joins=True):
             for field in entry.text_fields:
                 if field.name == "file_hash" and field.value:
-                    host_hashes.setdefault(field.value, []).append((entry.id, entry.path, set(entry.fields)))
+                    map_hashToFields.setdefault(field.value, []).append(EntryFields(
+                        entry_id=entry.id,
+                        path=entry.path,
+                        fields=set(entry.fields)
+                    ))
 
-        copied: list[Path] = []
-        deduplicated: list[Path] = []
-        missing: list[Path] = []
         for entry in target.all_entries(with_joins=True):
             source = target.library_dir / entry.path
             if not source.is_file():
                 print(f"Entry path does not exist: {source}")
-                missing.append(source)
+                mg.missing.append(source)
                 continue
 
             file_hash = FileSystemUtils.hash_file(source)
-            candidates = host_hashes.setdefault(file_hash, [])
+            candidates: list[EntryFields] = map_hashToFields.setdefault(file_hash, [])
+            host_entryFields = EntryFields()
             existing = next(
+                # Distinct files can share a hash, so each candidate is compared byte-for-byte.
                 (candidate for candidate in candidates
-                 if (host.library_dir / candidate[1]).is_file()
-                 and filecmp.cmp(source, host.library_dir / candidate[1], shallow=False)),
+                    if (host.library_dir / candidate.path).is_file()
+                    and filecmp.cmp(source, host.library_dir / candidate.path, shallow=False)
+                ),
                 None,
             )
             if existing is not None:
-                entry_id, host_path, host_fields = existing
-                print(f"{source} duplicates existing entry {host.library_dir / host_path}; merged tags and fields instead of adding a new entry.")
-                deduplicated.append(source)
+                host_entryFields = existing
+                print(f"{source} duplicates existing entry {host.library_dir / host_entryFields.path}; merged tags and fields instead of adding a new entry.")
+                mg.deduplicated.append(source)
             else:
-                # TODO For new tags, this handle copying tags, like parents, from the target library?
-                new_path = FileSystemUtils.find_new_path(host.library_dir, source.suffix)
-                shutil.copy2(source, host.library_dir / new_path)
-                FileSystemUtils.validate_file(source, host.library_dir / new_path)
-                entry_id = host.add_entries([Entry(
-                    path=new_path,
+                host_entryFields.path = FileSystemUtils.find_new_path(host.library_dir, source.suffix)
+                shutil.copy2(source, host.library_dir / host_entryFields.path)
+                FileSystemUtils.validate_file(source, host.library_dir / host_entryFields.path)
+                host_entryFields.entry_id = host.add_entries([Entry(
+                    path=host_entryFields.path,
                     folder=host.folder,
                     fields=[],
                     date_created=entry.date_created,
                     date_modified=entry.date_modified,
                     date_added=entry.date_added,
                 )])[0]
-                host_fields = set()
-                candidates.append((entry_id, new_path, host_fields))
-                copied.append(source)
+                host_entryFields.fields = set()
+                map_hashToFields[file_hash].append((host_entryFields.entry_id, host_entryFields.path, host_entryFields.fields))
+                mg.copied.append(source)
 
             fields = list(entry.fields)
             if not any(field.name == "file_hash" for field in fields):
@@ -600,12 +724,12 @@ class LibUtils:
             if not any(field.name == "name" for field in fields):
                 fields.append(TextField(name="name", value=Path(entry.filename).stem, is_multiline=False))
             for field in fields:
-                if field not in host_fields:
-                    host.add_field_to_entries(entry_ids=entry_id, field=field)
-                    host_fields.add(field)
+                if field not in host_entryFields.fields:
+                    host.add_field_to_entries(entry_ids=host_entryFields.entry_id, field=field)
+                    host_entryFields.fields.add(field)
 
-            host.add_tags_to_entries(entry_ids=entry_id, tag_ids=[tag_map[tag.id] for tag in entry.tags])
-            if entry.path.parent != Path("."):
-                LibUtils.tag_directory_hierarchy(host, entry.path, entry_id)
+            host.add_tags_to_entries(entry_ids=host_entryFields.entry_id, tag_ids=[idMap_targetToHost[tag.id] for tag in entry.tags])
+            if (target.library_dir / entry.path).parent != target.library_dir:
+                LibUtils.add_directory_hierarchy(host_graph, entry.path, host_entryFields.entry_id)
 
-        return copied, deduplicated, missing
+        return mg
