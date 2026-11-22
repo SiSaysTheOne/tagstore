@@ -45,17 +45,17 @@ echo "twin bytes" > "$WORK/target/Archive/dup1.txt"
 echo "twin bytes" > "$WORK/target/Docs/Work/dup2.txt"
 
 # --- TagStudio libraries ----------------------------------------------------------
-"$TAGSTORE" copyfilestolibrary --library-dir "$WORK/host"   --files-dir "$WORK/src_host"   >>"$LOG" 2>&1
-"$TAGSTORE" copyfilestolibrary --library-dir "$WORK/target" --files-dir "$WORK/src_target" >>"$LOG" 2>&1
+"$TAGSTORE" copyfilestolibrary --library-dir "$WORK/host"   --files-dir "$WORK/src_host" --tag-directories   >>"$LOG" 2>&1
+"$TAGSTORE" copyfilestolibrary --library-dir "$WORK/target" --files-dir "$WORK/src_target" --tag-directories >>"$LOG" 2>&1
 
 # --- Merge twice: the second run must change nothing -----------------------------
-first=$("$TAGSTORE" mergelibraries "$WORK/host" "$WORK/target" 2>>"$LOG" | tee -a "$LOG" | grep "^OK:")
+first=$("$TAGSTORE" mergelibraries --host-library "$WORK/host" --target-library "$WORK/target" 2>>"$LOG" | tee -a "$LOG" | grep "^OK:")
 echo "$first"
 if [[ "$first" != *": 6 copied, 2 already present, 0 missing"* ]]; then
     echo "FAIL: first merge should copy 6 files and merge 2 duplicates (log: $LOG)"
     exit 1
 fi
-second=$("$TAGSTORE" mergelibraries "$WORK/host" "$WORK/target" 2>>"$LOG" | tee -a "$LOG" | grep "^OK:")
+second=$("$TAGSTORE" mergelibraries --host-library "$WORK/host" --target-library "$WORK/target" 2>>"$LOG" | tee -a "$LOG" | grep "^OK:")
 echo "$second"
 if [[ "$second" != *": 0 copied, 8 already present, 0 missing"* ]]; then
     echo "FAIL: second merge was not idempotent (log: $LOG)"

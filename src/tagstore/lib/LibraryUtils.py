@@ -627,9 +627,12 @@ class LibUtils:
                     )])
 
     @staticmethod
-    def upload_file(tagGraph: TagGraph, hashIndex: HashIndex, files_dir: Path, uploaded_file: Path) -> Path | None:
+    def upload_file(tagGraph: TagGraph, hashIndex: HashIndex, files_dir: Path, uploaded_file: Path, tag_directories: bool) -> Path | None:
         """
         Copy `uploaded_file` into the library, or merge its tags onto an existing entry holding the same bytes.
+
+        With `tag_directories`, the file's directories below `files_dir` become a tag hierarchy on its entry.
+        Without it, the directory information is discarded; only the name, time, and hash are kept.
 
         `hashIndex` must index the library of `tagGraph`; the new entry is added to it so later uploads see it.
         """
@@ -644,8 +647,11 @@ class LibUtils:
         for candidate in hashIndex.get(file_hash):
             colliding_path = lib.library_dir / candidate.path
             if colliding_path.exists() and filecmp.cmp(uploaded_file, colliding_path, shallow=False):
-                LibUtils.add_directory_hierarchy(tagGraph, relativePath_filesDir, candidate.entry_id)
-                print(f"{uploaded_file} duplicates existing entry {colliding_path}; merged tags instead of adding a new entry.")
+                if tag_directories:
+                    LibUtils.add_directory_hierarchy(tagGraph, relativePath_filesDir, candidate.entry_id)
+                    print(f"{uploaded_file} duplicates existing entry {colliding_path}; merged tags instead of adding a new entry.")
+                else:
+                    print(f"{uploaded_file} duplicates existing entry {colliding_path}; not added again.")
                 return colliding_path
 
         # Copy file to library root with a new unique name
@@ -675,8 +681,9 @@ class LibUtils:
             lib.add_field_to_entries(entry_ids=entry_ids, field=field)
         hashIndex.add(file_hash, entry_ids[0], libFile_relativePath)
 
-        print(f"tagging file {uploaded_file} with tags based on its directory hierarchy")
-        LibUtils.add_directory_hierarchy(tagGraph, relativePath_filesDir, entry_ids[0])
+        if tag_directories:
+            print(f"tagging file {uploaded_file} with tags based on its directory hierarchy")
+            LibUtils.add_directory_hierarchy(tagGraph, relativePath_filesDir, entry_ids[0])
         # Return the new path of the file in the library after moving it to the root
         return libFile_fullPath
 

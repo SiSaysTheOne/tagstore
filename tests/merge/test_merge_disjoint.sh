@@ -27,12 +27,12 @@ echo "target c" > "$WORK/src_target/Music/Rock/c.txt"
 echo "target d" > "$WORK/src_target/Docs/Work/d.txt"
 
 # --- TagStudio libraries ----------------------------------------------------------
-"$TAGSTORE" copyfilestolibrary --library-dir "$WORK/host"   --files-dir "$WORK/src_host"   >>"$LOG" 2>&1
-"$TAGSTORE" copyfilestolibrary --library-dir "$WORK/target" --files-dir "$WORK/src_target" >>"$LOG" 2>&1
+"$TAGSTORE" copyfilestolibrary --library-dir "$WORK/host"   --files-dir "$WORK/src_host" --tag-directories   >>"$LOG" 2>&1
+"$TAGSTORE" copyfilestolibrary --library-dir "$WORK/target" --files-dir "$WORK/src_target" --tag-directories >>"$LOG" 2>&1
 
 # --- Merge twice: the second run must change nothing -----------------------------
-"$TAGSTORE" mergelibraries "$WORK/host" "$WORK/target" 2>>"$LOG" | tee -a "$LOG" | grep "^OK:"
-second=$("$TAGSTORE" mergelibraries "$WORK/host" "$WORK/target" 2>>"$LOG" | tee -a "$LOG" | grep "^OK:")
+"$TAGSTORE" mergelibraries --host-library "$WORK/host" --target-library "$WORK/target" 2>>"$LOG" | tee -a "$LOG" | grep "^OK:"
+second=$("$TAGSTORE" mergelibraries --host-library "$WORK/host" --target-library "$WORK/target" 2>>"$LOG" | tee -a "$LOG" | grep "^OK:")
 echo "$second"
 if [[ "$second" != *": 0 copied, 2 already present, 0 missing"* ]]; then
     echo "FAIL: second merge was not idempotent (log: $LOG)"

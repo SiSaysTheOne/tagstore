@@ -136,10 +136,12 @@ def cloneLibrary(library_dir: str, override_existing: bool):
 
     # Reconstruct tagstudio library
     lib = Library()
-    status = lib.open_library(library_dir)
-    if not status.success:
-        raise RuntimeError(f"Failed to open library after clone: {status.message}")
-    lib.close()
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library after clone: {status.message}")
+    finally:
+        lib.close()
 
     # TODO Verify that thumbnails are regenerated
         # If not, create a new method to do so
@@ -213,29 +215,30 @@ def checkFiles(library_dir: str, files_dir: str, strict: bool) -> None:
         raise ValueError("Files path cannot be a parent of library path.")
 
     lib = Library()
-    status = lib.open_library(library_dir)
-    if not status.success:
-        raise RuntimeError(f"Failed to open library: {status.message}")
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
 
-    # Read the library once: every file hash and the entries holding it
-    hashIndex = HashIndex.from_library(lib)
+        # Read the library once: every file hash and the entries holding it
+        hashIndex = HashIndex.from_library(lib)
 
-    for file in files_dir.rglob("*"):
+        for file in files_dir.rglob("*"):
 
-        if file.is_file() and ".TagStudio" not in file.parts:
-            file_hash = FileSystemUtils.hash_file(file)
+            if file.is_file() and ".TagStudio" not in file.parts:
+                file_hash = FileSystemUtils.hash_file(file)
 
-            entryPath: Path | None = None
-            for candidate in hashIndex.get(file_hash):
-                # Distinct files can share a hash, so --strict also compares the file bytestreams
-                colliding_path = lib.library_dir / candidate.path
-                if not strict or (colliding_path.exists() and filecmp.cmp(file, colliding_path, shallow=False)):
-                    entryPath = candidate.path
-                    break
+                entryPath: Path | None = None
+                for candidate in hashIndex.get(file_hash):
+                    # Distinct files can share a hash, so --strict also compares the file bytestreams
+                    colliding_path = lib.library_dir / candidate.path
+                    if not strict or (colliding_path.exists() and filecmp.cmp(file, colliding_path, shallow=False)):
+                        entryPath = candidate.path
+                        break
 
-            if entryPath is not None: click.echo(f"File {file} is a duplicate of the library file {entryPath}")
-
-    lib.close()
+                if entryPath is not None: click.echo(f"File {file} is a duplicate of the library file {entryPath}")
+    finally:
+        lib.close()
     print("Library closed successfully.")
 
 @cli.command()
@@ -260,34 +263,33 @@ def copyFilesToLibrary(library_dir: str, files_dir: str, delete_source: bool, ta
         raise ValueError("Files path cannot be a parent of library path.")
 
     lib = Library()
-    status = lib.open_library(library_dir)
-    if not status.success:
-        raise RuntimeError(f"Failed to open library: {status.message}")
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
 
-    lib_hash_initial = FileSystemUtils.hash_file(library_dir / ".TagStudio" / "ts_library.sqlite")
+        lib_hash_initial = FileSystemUtils.hash_file(library_dir / ".TagStudio" / "ts_library.sqlite")
 
-    LibUtils.add_untracked_files(lib)
+        LibUtils.add_untracked_files(lib)
 
-    # Built once and kept current by the calls below, so it is not rebuilt for every file
-    tagGraph = TagGraph.from_library(lib)
+        # Built once and kept current by the calls below, so it is not rebuilt for every file
+        tagGraph = TagGraph.from_library(lib)
 
-    LibUtils.flatten_library(tagGraph)
+        LibUtils.flatten_library(tagGraph)
 
-    # Built after flattening, which renames files, and kept current by upload_file
-    hashIndex = HashIndex.from_library(lib)
+        # Built after flattening, which renames files, and kept current by upload_file
+        hashIndex = HashIndex.from_library(lib)
 
-    for file in files_dir.rglob("*"):
-        # NOTE: This does not upload metadata files from other libraries
-        if file.is_file() and ".TagStudio" not in file.parts:
-            lib_file: Path
-            if tag_directories: lib_file = LibUtils.upload_file(tagGraph, hashIndex, files_dir, file)
-            else: lib_file = LibUtils.upload_file(tagGraph, hashIndex, file.parent, file)
-            
-            FileSystemUtils.validate_file(file, lib_file)
-            if delete_source:
-                file.unlink(missing_ok=True)
+        for file in files_dir.rglob("*"):
+            # NOTE: This does not upload metadata files from other libraries
+            if file.is_file() and ".TagStudio" not in file.parts:
+                lib_file: Path = LibUtils.upload_file(tagGraph, hashIndex, files_dir, file, tag_directories)
 
-    lib.close()
+                FileSystemUtils.validate_file(file, lib_file)
+                if delete_source:
+                    file.unlink(missing_ok=True)
+    finally:
+        lib.close()
     print("Library closed successfully.")
 
     FileSystemUtils.remove_empty_directories(library_dir)
@@ -310,8 +312,8 @@ def copyFilesToLibrary(library_dir: str, files_dir: str, delete_source: bool, ta
 
 
 @cli.command()
-@click.argument("library-dir", type=EXISTING_DIR)
-@click.argument("tag-id", type=int)
+@click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
+@click.option("--tag-id", required=True, type=int, help="ID of the tag to remove (see listalltags)")
 @click.option(
     "--delete-all-children",
     is_flag=True,
@@ -363,7 +365,7 @@ def removeTagFromLibrary(library_dir: str, tag_id: int, delete_all_children: boo
     )
 
 @cli.command()
-@click.argument("library-dir", type=EXISTING_DIR)
+@click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
 def listAllTags(library_dir: str) -> None:
     library_dir = Path(library_dir)
     if(not (library_dir / ".TagStudio" / "ts_library.sqlite").is_file()):
@@ -380,10 +382,10 @@ def listAllTags(library_dir: str) -> None:
         lib.close()
 
 @cli.command()
-@click.argument("library-dir", type=EXISTING_DIR)
-@click.argument("output", type=NonEmptyPath(dir_okay=False, resolve_path=True))
+@click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
+@click.option("--output", required=True, type=NonEmptyPath(dir_okay=False, resolve_path=True), help="Image file to write; the format comes from the suffix (e.g. .svg, .png)")
 def drawTagGraph(library_dir: str, output: str) -> None:
-    """Render LIBRARY_DIR's tag graph to OUTPUT with Graphviz (format from the suffix, e.g. .svg, .png)."""
+    """Render the library's tag graph to an image with Graphviz."""
     library_dir = Path(library_dir)
     output = Path(output)
     if(not (library_dir / ".TagStudio" / "ts_library.sqlite").is_file()):
@@ -407,8 +409,8 @@ def drawTagGraph(library_dir: str, output: str) -> None:
 
 # TODO: Declare as a local filesystem operation
 @cli.command()
-@click.argument("host-library", type=EXISTING_DIR)
-@click.argument("target-library", type=EXISTING_DIR)
+@click.option("--host-library", required=True, type=EXISTING_DIR, help="Path to the library that receives the merge")
+@click.option("--target-library", required=True, type=EXISTING_DIR, help="Path to the library merged into the host")
 @click.option(
     "--delete-target",
     is_flag=True,
@@ -416,7 +418,7 @@ def drawTagGraph(library_dir: str, output: str) -> None:
     help="Delete the target library once all of its entries are in the host.",
 )
 def mergeLibraries(host_library: str, target_library: str, delete_target: bool) -> None:
-    """Merge TARGET_LIBRARY's files, fields, and tags into HOST_LIBRARY."""
+    """Merge the target library's files, fields, and tags into the host library."""
     host_dir = Path(host_library)
     target_dir = Path(target_library)
 
