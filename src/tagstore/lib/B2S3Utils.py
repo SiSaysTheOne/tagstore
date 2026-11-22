@@ -17,6 +17,8 @@ no CLI arguments for configuration:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -174,11 +176,66 @@ def _parse_dt(raw: str | None) -> datetime | None:
     except ValueError:
         return None
 
+@dataclass
+class HashCheck:
+    """Outcome of comparing local SHA-1 hashes against the bucket, as lists of keys."""
+
+    matched: list[str] = field(default_factory=list)
+    mismatched: list[str] = field(default_factory=list)  # remote SHA-1 differs from the local one
+    missing: list[str] = field(default_factory=list)  # no object with this key in the bucket
+    unverifiable: list[str] = field(default_factory=list)  # object exists but carries no SHA-1 to compare
+
+    def is_ok(self) -> bool:
+        return not (self.mismatched or self.missing or self.unverifiable)
+
+
+# TODO?: If B2 handles checksum, maybe we shouldn't write our own file_hash_sha1. It seems needlessly redundant
+def check_hashes(
+    *,
+    bucket: str,
+    map_keysToSHA1: dict[str, str],
+    client: BaseClient,
+) -> HashCheck:
+    """Compare each key's local SHA-1 hex digest against the SHA-1 stored with the object in ``bucket``.
+
+    One HEAD request per key. The remote SHA-1 is B2's own SHA-1 checksum when the object has one,
+    otherwise the ``file_hash_sha1`` user metadata written by :func:`upload_file`.
+    """
+    result = HashCheck()
+    for key in sorted(map_keysToSHA1):
+        try:
+            remote = object_metadata(bucket, key, client)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in ("404", "NoSuchKey"):
+                result.missing.append(key)
+                continue
+            raise
+        if remote.file_hash_sha1 is None:
+            result.unverifiable.append(key)
+        elif remote.file_hash_sha1.lower() == map_keysToSHA1[key].lower():
+            result.matched.append(key)
+        else:
+            result.mismatched.append(key)
+    return result
+
+
+def _checksum_sha1_hex(raw: str | None) -> str | None:
+    """S3 returns ``ChecksumSHA1`` base64-encoded; convert it to hex like ``file_hash_sha1``.
+
+    A multipart object's checksum (``"<base64>-<parts>"``) is a checksum of the part checksums,
+    not the file's SHA-1, so it is ignored.
+    """
+    if not raw or "-" in raw:
+        return None
+    try:
+        return base64.b64decode(raw, validate=True).hex()
+    except (binascii.Error, ValueError):
+        return None
 
 def _metadata_from_head(key: str, resp: dict) -> ObjectMetadata:
     user_md = dict(resp.get("Metadata", {}))
     file_hash_sha1 = (
-        resp.get("ChecksumSHA1")
+        _checksum_sha1_hex(resp.get("ChecksumSHA1"))
         or user_md.get("file_hash_sha1")
         or user_md.get("sha1")
     )

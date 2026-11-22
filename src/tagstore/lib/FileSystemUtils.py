@@ -11,8 +11,8 @@ class FileSystemUtils:
                 return candidate
 
     @staticmethod
-    def hash_file(path: Path) -> str:
-        hasher = hashlib.sha256()
+    def hash_file(path: Path, algorithm: str = "sha256") -> str:
+        hasher = hashlib.new(algorithm)
         with path.open("rb") as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
                 hasher.update(chunk)

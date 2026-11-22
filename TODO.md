@@ -1,0 +1,5 @@
+- version of upload where the file directory inforamtion is discarded; only name, time, ... is collected
+- Abstract CLI to be backup-solution agnostic
+- Abstract CLI to be local filesystem agnostic
+- Make all CLI methods non-positional (must declare all arguments as flags or options)
+- For all methods that open a library, use a try:finally pattern (like removeTagFromLibrary)

@@ -1,11 +1,13 @@
 import hashlib
 import shutil
 from pathlib import Path
-from tagstore.lib.LibraryUtils import LibUtils, TagGraph, MergeResult
+from tagstore.lib.LibraryUtils import HashIndex, LibUtils, TagGraph, MergeResult
 from tagstore.lib.FileSystemUtils import FileSystemUtils
 from tagstore.lib import B2S3Utils
 from tagstudio.core.library.alchemy.library import Library
-from tagstudio.core.constants import RESERVED_TAG_END
+from tagstudio.core.constants import IGNORE_NAME, RESERVED_TAG_END, TS_FOLDER_NAME
+import filecmp
+
 
 from botocore.exceptions import BotoCoreError, ClientError
 import click
@@ -48,10 +50,64 @@ EXISTING_FILE = NonEmptyPath(exists=True, dir_okay=False, resolve_path=True)
 def cli():
     pass
 
-# Files that compose a library: (flat file system, .TagStudio/ts_library.sqlite, and .TagStudio/ts_ignore)
+@cli.command
+@click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
+def verifyLibrary(library_dir: str):
+    """Check that every file of the local library is in the bucket with the same SHA-1."""
+    library_dir = Path(library_dir)
+    if(not library_dir.exists() or not library_dir.is_dir()):
+        raise FileNotFoundError(f"Library path does not exist or is not a directory: {library_dir}")
+    db_path = library_dir / TS_FOLDER_NAME / "ts_library.sqlite"
+    if(not db_path.is_file()):
+        raise FileNotFoundError(f"Not a TagStudio library (no {TS_FOLDER_NAME}/ts_library.sqlite): {library_dir}")
 
-# TODO Abstract this CLI to be backup-solution agnostic
-# TODO? Abstract this CLI to be local filesystem agnostic
+    # Keys are library-relative POSIX paths, the same keys backupLibrary uploads under.
+    # The library's own file_hash field is SHA-256, so SHA-1 is computed here to match the bucket.
+    map_keysToSHA1: dict[str, str] = {}
+    # Hashed before opening, since opening the library may write to its database
+    for path in (db_path, library_dir / TS_FOLDER_NAME / IGNORE_NAME):
+        if path.is_file():
+            map_keysToSHA1[path.relative_to(library_dir).as_posix()] = FileSystemUtils.hash_file(path, "sha1")
+
+    missing_locally: list[str] = []
+    lib = Library()
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
+        for entry in lib.all_entries():
+            key = entry.path.as_posix()
+            file = library_dir / entry.path
+            if file.is_file():
+                map_keysToSHA1[key] = FileSystemUtils.hash_file(file, "sha1")
+            else:
+                missing_locally.append(key)
+    finally:
+        lib.close()
+
+    client, bucket = _connect()
+    try:
+        print("beginning verification by comparing hashes")
+        result = B2S3Utils.check_hashes(bucket=bucket, map_keysToSHA1=map_keysToSHA1, client=client)
+    except (ClientError, BotoCoreError) as exc:
+        raise RuntimeError(f"Checking hashes against '{bucket}' failed: {exc}") from exc
+
+    for key in missing_locally:
+        click.echo(f"MISSING LOCALLY: {key}")
+    for key in result.missing:
+        click.echo(f"MISSING IN BUCKET: {key}")
+    for key in result.mismatched:
+        click.echo(f"HASH MISMATCH: {key}")
+    for key in result.unverifiable:
+        click.echo(f"NO REMOTE SHA-1: {key}")
+
+    click.echo(
+        f"{len(result.matched)} matched, {len(result.mismatched)} mismatched, {len(result.missing)} missing in bucket, "
+        f"{len(result.unverifiable)} without a remote SHA-1, {len(missing_locally)} missing locally"
+    )
+    if missing_locally or not result.is_ok():
+        raise RuntimeError(f"Library '{library_dir}' does not match bucket '{bucket}'.")
+    click.echo(f"OK: every file of '{library_dir}' is in '{bucket}' with the same SHA-1")
 
 @cli.command()
 @click.option("--library-dir", required=True, type=NEW_OR_EXISTING_DIR, help="Path to the library directory")
@@ -130,21 +186,67 @@ def backupLibrary(library_dir: str, override_existing: bool, clear_bucket: bool)
         if file.is_file() and not file.is_relative_to(thumbs_dir)
     ]
     for file in files:
+        print(f"uploading file {file.name}")
         key = file.relative_to(library_dir).as_posix()
         file_hash_sha1 = hashlib.sha1(file.read_bytes()).hexdigest()
         B2S3Utils.upload_file(bucket, key, file, client, file_hash_sha1=file_hash_sha1)
 
     click.echo(f"OK: backed up {len(files)} file(s) from '{library_dir}' to '{bucket}'")
 
-# TODO: Declare as a local filesystem operation
+@cli.command()
+@click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
+@click.option("--files-dir", required=True, type=EXISTING_DIR, help="Path to the files directory")
+@click.option("--strict", is_flag=True, default=False, help="Check file contents, not just hashes")
+def checkFiles(library_dir: str, files_dir: str, strict: bool) -> None:
+    library_dir: Path = Path(library_dir)
+    files_dir: Path = Path(files_dir)
+
+    if(not library_dir.exists() or not library_dir.is_dir()):
+        raise FileNotFoundError(f"Library path does not exist or is not a directory: {library_dir}")
+    if(not files_dir.exists() or not files_dir.is_dir()):
+        raise FileNotFoundError(f"Files path does not exist or is not a directory: {files_dir}")
+    if(library_dir == files_dir):
+        raise ValueError("Library path and files path cannot be the same.")
+    if(library_dir in files_dir.parents):
+        raise ValueError("Library path cannot be a parent of files path.")
+    if(files_dir in library_dir.parents):
+        raise ValueError("Files path cannot be a parent of library path.")
+
+    lib = Library()
+    status = lib.open_library(library_dir)
+    if not status.success:
+        raise RuntimeError(f"Failed to open library: {status.message}")
+
+    # Read the library once: every file hash and the entries holding it
+    hashIndex = HashIndex.from_library(lib)
+
+    for file in files_dir.rglob("*"):
+
+        if file.is_file() and ".TagStudio" not in file.parts:
+            file_hash = FileSystemUtils.hash_file(file)
+
+            entryPath: Path | None = None
+            for candidate in hashIndex.get(file_hash):
+                # Distinct files can share a hash, so --strict also compares the file bytestreams
+                colliding_path = lib.library_dir / candidate.path
+                if not strict or (colliding_path.exists() and filecmp.cmp(file, colliding_path, shallow=False)):
+                    entryPath = candidate.path
+                    break
+
+            if entryPath is not None: click.echo(f"File {file} is a duplicate of the library file {entryPath}")
+
+    lib.close()
+    print("Library closed successfully.")
+
 @cli.command()
 @click.option("--library-dir", required=True, type=NEW_OR_EXISTING_DIR, help="Path to the library directory")
 @click.option("--files-dir", required=True, type=EXISTING_DIR, help="Path to the files directory")
 @click.option("--delete-source", is_flag=True, default=False, help="Delete source files after copying")
-def copyFilesToLibrary(library_dir: str, files_dir: str, delete_source: bool) -> None:
-    library_dir = Path(library_dir)
+@click.option("--tag-directories", is_flag=True, default=False, help="Use the directory paths as tag heirarchies for each file within the files-dir directory")
+def copyFilesToLibrary(library_dir: str, files_dir: str, delete_source: bool, tag_directories: bool) -> None:
+    library_dir: Path = Path(library_dir)
     library_dir.mkdir(parents=True, exist_ok=True)
-    files_dir = Path(files_dir)
+    files_dir: Path = Path(files_dir)
 
     if(not library_dir.exists() or not library_dir.is_dir()):
         raise FileNotFoundError(f"Library path does not exist or is not a directory: {library_dir}")
@@ -171,10 +273,16 @@ def copyFilesToLibrary(library_dir: str, files_dir: str, delete_source: bool) ->
 
     LibUtils.flatten_library(tagGraph)
 
+    # Built after flattening, which renames files, and kept current by upload_file
+    hashIndex = HashIndex.from_library(lib)
+
     for file in files_dir.rglob("*"):
         # NOTE: This does not upload metadata files from other libraries
         if file.is_file() and ".TagStudio" not in file.parts:
-            lib_file = LibUtils.upload_file(tagGraph, files_dir, file)
+            lib_file: Path
+            if tag_directories: lib_file = LibUtils.upload_file(tagGraph, hashIndex, files_dir, file)
+            else: lib_file = LibUtils.upload_file(tagGraph, hashIndex, file.parent, file)
+            
             FileSystemUtils.validate_file(file, lib_file)
             if delete_source:
                 file.unlink(missing_ok=True)
@@ -191,17 +299,31 @@ def copyFilesToLibrary(library_dir: str, files_dir: str, delete_source: bool) ->
     if(lib_hash_initial == lib_hash_final):
         print("Library operations were probably idempotent.")
 
+# The --delete-all-children option is declared on the command, but removeTagFromLibrary(library_dir, tag_id) has no parameter for it and doesn't implement it. Without
+#   the flag, the command removes only tag 1000 and leaves its children and entries alone.
+
+#   If you want me to implement the flag, I need three answers, because the help text ("Delete all tags and entries that are children of the target tag") covers things
+#   that can't be undone:
+#   1. Tags: should it remove every descendant, or only the direct children? And what about a descendant that also has a parent outside tag 1000's tree?
+#   2. Entries: should it delete the entries tagged with those tags from the library, or only remove the tags from them?
+#   3. Files: if entries are deleted, should their files on disk be deleted too?
+
+
 @cli.command()
 @click.argument("library-dir", type=EXISTING_DIR)
-@click.argument("tag_id", type=int)
+@click.argument("tag-id", type=int)
 @click.option(
     "--delete-all-children",
     is_flag=True,
     default=False,
     help="Delete all tags and entries that are children of the target tag",
 )
-def removeTagFromLibrary(library_dir: str, tag_id: int) -> None:
-    """Remove a tag from the library and all of its entries."""
+def removeTagFromLibrary(library_dir: str, tag_id: int, delete_all_children: bool) -> None:
+    """
+    Remove a tag from the library and all of its entries and files.
+    
+    With delete_all_children, the same operation is performed on each child tag.
+    """
     library_dir = Path(library_dir)
     if(not (library_dir / ".TagStudio" / "ts_library.sqlite").is_file()):
         raise FileNotFoundError(f"Not a TagStudio library (no .TagStudio/ts_library.sqlite): {library_dir}")
@@ -218,13 +340,44 @@ def removeTagFromLibrary(library_dir: str, tag_id: int) -> None:
         if tag is None:
             raise ValueError(f"Tag with ID {tag_id} does not exist in the library.")
 
-        # Also removes the tag from every entry, and drops its aliases and parent/child links
-        if not lib.remove_tag(tag_id):
-            raise RuntimeError(f"Failed to remove tag '{tag.name}' (ID {tag_id}).")
+        tag_ids: list[int] = [tag_id]
+        if(delete_all_children):
+            # Every descendant goes, including ones that also have parents outside this tag's tree
+            tag_ids.extend(sorted(TagGraph.from_library(lib).get_descendants(tag_id)))
+
+        # Collect the entries before the tags are removed, since removing a tag also removes its entry links
+        entry_ids = LibUtils.get_taggedEntryIds(lib, tag_ids)
+        deleted_files = LibUtils.delete_entries(lib, entry_ids)
+
+        for remove_id in tag_ids:
+            # TODO?: Maybe make a TagGraph method for removing a tag if deletion is required in other methods so this logic isn't repeated
+            # Also drops the tag's aliases and parent/child links
+            if not lib.remove_tag(remove_id):
+                raise RuntimeError(f"Failed to remove tag ID {remove_id}.")
     finally:
         lib.close()
 
-    click.echo(f"OK: removed tag '{tag.name}' (ID {tag_id}) from the library and all its entries.")
+    click.echo(
+        f"OK: removed tag '{tag.name}' (ID {tag_id}) and {len(tag_ids) - 1} descendant tag(s); "
+        f"deleted {len(entry_ids)} entries and {len(deleted_files)} files."
+    )
+
+@cli.command()
+@click.argument("library-dir", type=EXISTING_DIR)
+def listAllTags(library_dir: str) -> None:
+    library_dir = Path(library_dir)
+    if(not (library_dir / ".TagStudio" / "ts_library.sqlite").is_file()):
+        raise FileNotFoundError(f"Not a TagStudio library (no .TagStudio/ts_library.sqlite): {library_dir}")
+
+    lib = Library()
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
+        for tag in lib.tags:
+            click.echo(f"{tag.name}: {tag.id}")
+    finally:
+        lib.close()
 
 @cli.command()
 @click.argument("library-dir", type=EXISTING_DIR)

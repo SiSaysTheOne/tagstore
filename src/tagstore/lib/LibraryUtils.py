@@ -7,14 +7,14 @@ from rustworkx.visualization import graphviz_draw
 import b2sdk.v2 as b2
 from tagstore.lib.TimeFormats import get_time
 from tagstore.lib.FileSystemUtils import FileSystemUtils
-from tagstudio.core.library.alchemy.fields import TextField
+from tagstudio.core.library.alchemy.fields import DatetimeField, TextField
 from tagstudio.core.library.alchemy.library import Library
 from tagstudio.core.library.alchemy.models import Tag
 from tagstudio.core.constants import RESERVED_TAG_END
 from datetime import datetime as dt
 from tagstudio.core.library.alchemy.models import Entry
 import more_itertools
-from sqlalchemy import select, update as sql_update
+from sqlalchemy import delete as sql_delete, select, update as sql_update
 from sqlalchemy.orm import Session
 from tagstudio.core.library.alchemy.joins import TagEntry
 
@@ -156,6 +156,14 @@ class TagGraph:
             children.append(self.graph[node].id)
         return children
 
+    def get_descendants(self, tag_id: int) -> list[int]:
+        """Get all the descendent tag IDs of the given tag"""
+        descendants: list[int] = []
+        graph_id = self.idMap_libToGraph[tag_id]
+        for node in rx.descendants(self.graph, graph_id):
+            descendants.append(self.graph[node].id)
+        return descendants
+
     def get_dirtyTags(self) -> DirtyTags:
         """List every place this graph violates parent-, child-, or root-uniqueness."""
         dirty = DirtyTags()
@@ -234,21 +242,13 @@ class TagGraph:
             image_type=path.suffix.lstrip(".") or None,
         )
 
-    # unsorted
-
-    def copyAllFromMap(self, other: "TagGraph", idMap_otherToSelf: dict[int, int]) -> None:
-        pass
-
-    def copyAllFromList(self, other: "TagGraph", idList_other: list[int]) -> None:
-        pass
-
     # two-graph methods
 
     def map_to(self, other: "TagGraph", strict: bool = True) -> dict[int, int]:
         """
         Map every tag of `other` to a tag id in this graph, creating tags in as needed. 
         
-        Tags are kept updated gradually in `self.graph` and then written all at once at the end to `self.lib`.
+        Tags are kept updated gradually in `self.graph` and `self.lib`.
 
         Returns the map from other's tag ids to this graph's tag ids.
 
@@ -258,6 +258,7 @@ class TagGraph:
         Tags that cannot be reached from a root (e.g. a cycle with no root above it) are duplicated into the host library without any attempt to map to the host tags.
 
         strict: raise ValueError when a tag matches several tags here. Otherwise such a tag is created, leaving this graph dirty.
+        - If this method is exits early, any number of the tags from `other` could be present in `self`. Fix the offending tags in `other`, then rerun this method.
         """
         idMap_otherToSelf: dict[int, int] = {}
 
@@ -293,16 +294,15 @@ class TagGraph:
                         queued.add(child_id)
                         queue.append(child_id)
 
+        # unreachable = set(other.get_tagIds()) - set(idMap_otherToSelf)
         unreachable: list[int] = []
         for tag_id in other.get_tagIds():
             if tag_id not in idMap_otherToSelf:
                 unreachable.append(tag_id)
         for tag_id in unreachable:
             idMap_otherToSelf[tag_id] = self._copy_tag(other, tag_id)
-        for tag_id in unreachable:
-            self._link_parents(other, tag_id, idMap_otherToSelf)
 
-        # Links to parents mapped after their child (cycles) are added now
+        # Handle cycles: Add edges to parents mapped after their child
         for tag_id in other.get_tagIds():
             self._link_parents(other, tag_id, idMap_otherToSelf)
 
@@ -405,8 +405,6 @@ class TagGraph:
         print(f"merged {len(tag_ids)} tags named '{new_tag.name}' into tag {new_tag.id}")
         return new_tag.id
 
-
-
     def _map_tag(self, other: "TagGraph", tag_id: int, idMap_otherToSelf: dict[int, int], strict: bool = True) -> None:
         """Map other's tag `tag_id` to a tag here, matching under its already mapped parents or creating it."""
         name = other.get_tag(tag_id).name
@@ -415,7 +413,7 @@ class TagGraph:
             if parent_id in idMap_otherToSelf:
                 mapped_parents.append(idMap_otherToSelf[parent_id])
 
-        # Parents can share one child, so only distinct tags here count as separate matches
+        # Parents can share one child; the set ensures the same tag isn't counted as a match multiple times
         matches: set[int] = set()
         if mapped_parents:
             for self_parent_id in mapped_parents:
@@ -423,7 +421,6 @@ class TagGraph:
         else:
             matches.update(self._get_rootsByName(name))
 
-        # TODO: Does this handle PUP and CUP?
         # A tag sharing its name with a sibling (or another root) in other is ambiguous too:
         # otherwise the first one would be created and the rest would merge into it
         other_ambiguous = False
@@ -453,7 +450,10 @@ class TagGraph:
         self._link_parents(other, tag_id, idMap_otherToSelf)
 
     def _link_parents(self, other: "TagGraph", tag_id: int, idMap_otherToSelf: dict[int, int]) -> None:
-        """Give the tag here that other's `tag_id` maps to every mapped parent (and built-in parent) it has in other."""
+        """
+        Add parents to the tag in `self.lib` corresponding to the tag in `other.lib` with id `tag_id`.
+        Edges are made for the parents in `other.lib` that already exist in `self.lib`. 
+        """
         lib = self.get_library()
         self_id = idMap_otherToSelf[tag_id]
         self_parent_ids: list[int] = []
@@ -497,6 +497,30 @@ class EntryFields:
     entry_id: int = field(default_factory=int)
     path: Path = field(default_factory=Path)
     fields: set = field(default_factory=set)
+
+@dataclass
+class HashedEntry:
+    entry_id: int
+    path: Path # relative to the library directory
+
+@dataclass
+class HashIndex:
+    """Every file hash in a library and the entries holding it. Distinct files can share a hash, so a hash maps to several entries."""
+    entries: dict[str, list[HashedEntry]] = field(default_factory=dict)
+
+    @staticmethod
+    def from_library(lib: Library) -> "HashIndex":
+        index = HashIndex()
+        for entry in lib.all_entries():
+            for file_hash in LibUtils.get_fieldValues(entry, "file_hash"):
+                index.add(file_hash, entry.id, entry.path)
+        return index
+
+    def add(self, file_hash: str, entry_id: int, path: Path) -> None:
+        self.entries.setdefault(file_hash, []).append(HashedEntry(entry_id=entry_id, path=path))
+
+    def get(self, file_hash: str) -> list[HashedEntry]:
+        return self.entries.get(file_hash, [])
 
 
 class LibUtils:
@@ -542,6 +566,54 @@ class LibUtils:
         lib.add_tags_to_entries(entry_ids=entry_id, tag_ids=current_id)
 
     @staticmethod
+    def get_fieldValues(entry: Entry, field_name: str) -> list:
+        """
+        Get the values of every field on `entry` named `field_name`. An entry can hold several fields with the same name.
+
+        Fields are lazy loaded, so the entry's session must still be open (e.g. inside a lib.all_entries() loop).
+        """
+        values = []
+        for field in entry.fields:
+            if field.name == field_name:
+                values.append(field.value)
+        return values
+
+    @staticmethod
+    def get_taggedEntryIds(lib: Library, tag_ids: list[int]) -> list[int]:
+        """Get the ids of every entry tagged with at least one of `tag_ids`."""
+        with Session(lib.engine) as session:
+            entry_ids: set[int] = set(session.scalars(select(TagEntry.entry_id).where(TagEntry.tag_id.in_(tag_ids))))
+        return sorted(entry_ids)
+
+    @staticmethod
+    def delete_entries(lib: Library, entry_ids: list[int]) -> list[Path]:
+        """
+        Delete entries from the library, then delete their files from disk. Returns the deleted files.
+
+        Library.remove_entries() only deletes the entry rows and leaves their tag links and fields behind,
+        so those rows are deleted here in the same transaction.
+        """
+        paths: list[Path] = None
+        with Session(lib.engine) as session:
+            paths = list(session.scalars(select(Entry.path).where(Entry.id.in_(entry_ids))))
+            session.execute(sql_delete(TagEntry).where(TagEntry.entry_id.in_(entry_ids)))
+            session.execute(sql_delete(TextField).where(TextField.entry_id.in_(entry_ids)))
+            session.execute(sql_delete(DatetimeField).where(DatetimeField.entry_id.in_(entry_ids)))
+            session.execute(sql_delete(Entry).where(Entry.id.in_(entry_ids)))
+            session.commit()
+
+        # Files go after the commit: a file left behind by a failure can be re-added, a deleted file cannot be restored
+        deleted: list[Path] = []
+        for path in paths:
+            file = lib.library_dir / path
+            if file.is_file():
+                file.unlink()
+                deleted.append(file)
+            else:
+                print(f"Entry file does not exist: {file}")
+        return deleted
+
+    @staticmethod
     def add_untracked_files(lib: Library) -> None:
         for file in lib.library_dir.rglob("*"):
             if file.is_file() and ".TagStudio" not in file.parts:
@@ -555,26 +627,24 @@ class LibUtils:
                     )])
 
     @staticmethod
-    def upload_file(tagGraph: TagGraph, files_dir: Path, uploaded_file: Path) -> Path | None:
+    def upload_file(tagGraph: TagGraph, hashIndex: HashIndex, files_dir: Path, uploaded_file: Path) -> Path | None:
+        """
+        Copy `uploaded_file` into the library, or merge its tags onto an existing entry holding the same bytes.
+
+        `hashIndex` must index the library of `tagGraph`; the new entry is added to it so later uploads see it.
+        """
         lib = tagGraph.get_library()
-        relative = uploaded_file.relative_to(files_dir)
+        relativePath_filesDir = uploaded_file.relative_to(files_dir)
 
         # Generate hash
         file_hash = FileSystemUtils.hash_file(uploaded_file)
 
         # Compare hash to existing files in the library
-        for entry in lib.all_entries():
-            if not any(
-                field.name == "file_hash"
-                and field.value == file_hash for field in entry.fields
-            ):
-                continue
-
-            # Distinct files can share a hash, so compare file bytestreams of every entry with that hash
-            colliding_path = lib.library_dir / entry.path
+        # If the bytestreams are identical, copy new tags onto the existing file and inform the user
+        for candidate in hashIndex.get(file_hash):
+            colliding_path = lib.library_dir / candidate.path
             if colliding_path.exists() and filecmp.cmp(uploaded_file, colliding_path, shallow=False):
-                # If the bytestreams are identical, copy new tags onto the existing file and inform the user
-                LibUtils.add_directory_hierarchy(tagGraph, relative, entry.id)
+                LibUtils.add_directory_hierarchy(tagGraph, relativePath_filesDir, candidate.entry_id)
                 print(f"{uploaded_file} duplicates existing entry {colliding_path}; merged tags instead of adding a new entry.")
                 return colliding_path
 
@@ -603,9 +673,10 @@ class LibUtils:
             print(f"Warning: Could not extract time from filename {uploaded_file.stem}")
         for field in fields:
             lib.add_field_to_entries(entry_ids=entry_ids, field=field)
+        hashIndex.add(file_hash, entry_ids[0], libFile_relativePath)
 
         print(f"tagging file {uploaded_file} with tags based on its directory hierarchy")
-        LibUtils.add_directory_hierarchy(tagGraph, relative, entry_ids[0])
+        LibUtils.add_directory_hierarchy(tagGraph, relativePath_filesDir, entry_ids[0])
         # Return the new path of the file in the library after moving it to the root
         return libFile_fullPath
 
@@ -617,13 +688,7 @@ class LibUtils:
             entry_full_path = lib.library_dir / entry.path
             is_flat = entry_full_path.parent == lib.library_dir
 
-            # If the entry is already flat, skip it.
-            if (
-                is_flat
-                and any(field.name == "filename_time" for field in entry.fields)
-                and any(field.name == "file_hash" for field in entry.fields)
-            ):
-                continue
+            if (is_flat and LibUtils.get_fieldValues(entry, "file_hash")): continue
 
             if not entry_full_path.exists():
                 print(f"Entry path does not exist: {entry_full_path}")
@@ -633,16 +698,16 @@ class LibUtils:
 
             # Create default fields; the name keeps the original stem since the file is renamed below
             fields: list[TextField] = []
-            if not any(field.name == "file_hash" for field in entry.fields):
+            if not LibUtils.get_fieldValues(entry, "file_hash"):
                 fields.append(TextField(name="file_hash", value=FileSystemUtils.hash_file(entry_full_path), is_multiline=False))
-            if not any(field.name == "name" for field in entry.fields):
+            if not LibUtils.get_fieldValues(entry, "name"):
                 fields.append(TextField(name="name", value=entry.path.stem, is_multiline=False))
-            if file_time is not None and not any(field.name == "filename_time" for field in entry.fields):
+            if file_time is not None and not LibUtils.get_fieldValues(entry, "filename_time"):
                 fields.append(TextField(name="filename_time", value=file_time, is_multiline=False))
             for field in fields:
                 lib.add_field_to_entries(entry_ids=entry.id, field=field)
 
-            if is_flat and file_time is None:
+            if is_flat:
                 new_path = entry.path
             else:
                 LibUtils.add_directory_hierarchy(tagGraph, entry.path, entry.id)
@@ -715,7 +780,7 @@ class LibUtils:
                     date_added=entry.date_added,
                 )])[0]
                 host_entryFields.fields = set()
-                map_hashToFields[file_hash].append((host_entryFields.entry_id, host_entryFields.path, host_entryFields.fields))
+                map_hashToFields[file_hash].append(host_entryFields)
                 mg.copied.append(source)
 
             fields = list(entry.fields)

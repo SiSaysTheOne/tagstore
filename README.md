@@ -19,3 +19,5 @@ Is it possible for a TagGraph to become out of sync with its library? Certainly.
 - Whenever a method creates a TagGraph, it should not update that graph's library until all operations are complete.
     - There should be an update() method to refresh the graph with the new library.
 - 
+
+- Files that compose a library: (flat file system, .TagStudio/ts_library.sqlite, and .TagStudio/ts_ignore)
