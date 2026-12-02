@@ -7,6 +7,8 @@ from tagstore.lib import B2S3Utils
 from tagstudio.core.library.alchemy.library import Library
 from tagstudio.core.constants import IGNORE_NAME, RESERVED_TAG_END, TS_FOLDER_NAME
 import filecmp
+import time
+from datetime import datetime
 
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -164,12 +166,22 @@ def cloneLibrary(library_dir: str, override_existing: bool):
     default=False,
     help="Clear the bucket before uploading.",
 )
-def backupLibrary(library_dir: str, override_existing: bool, clear_bucket: bool):
+@click.option(
+    "--time-cutoff",
+    default=None,
+    type=click.DateTime(),
+    help="Do not upload files last modified before this local date and time (e.g. 2026-11-30 or 2026-11-30T18:00:00).",
+)
+def backupLibrary(library_dir: str, override_existing: bool, clear_bucket: bool, time_cutoff: datetime):
+
+    # backupStarted_unixTime = int(time.time())
 
     library_dir = Path(library_dir)
     if(not library_dir.exists() or not library_dir.is_dir()):
         raise FileNotFoundError(f"Library path does not exist or is not a directory: {library_dir}")
-    
+    if(clear_bucket and time_cutoff is not None):
+        raise ValueError("--clear-bucket and --time-cutoff cannot be combined: files older than the cutoff would be deleted from the bucket and not uploaded again.")
+
     client, bucket = _connect()
 
     object_keys = B2S3Utils.list_object_keys(bucket, client)
@@ -185,15 +197,22 @@ def backupLibrary(library_dir: str, override_existing: bool, clear_bucket: bool)
     thumbs_dir = library_dir / ".TagStudio" / "thumbs"
     files = [
         file for file in library_dir.rglob("*")
-        if file.is_file() and not file.is_relative_to(thumbs_dir)
+        if file.is_file() and not file.is_relative_to(thumbs_dir)  
     ]
+    skipped: list[Path] = []
     for file in files:
-        print(f"uploading file {file.name}")
         key = file.relative_to(library_dir).as_posix()
-        file_hash_sha1 = hashlib.sha1(file.read_bytes()).hexdigest()
+        file_datetime = datetime.fromtimestamp(file.stat().st_mtime)
+        if time_cutoff is not None and file_datetime < time_cutoff:
+            print(f"skipping file {key}: last modified {file_datetime:%Y-%m-%d %H:%M:%S}, before the cutoff")
+            skipped.append(file)
+            continue
+        print(f"uploading file {key}")
+        # Hashed in chunks, so large files are not read into memory at once
+        file_hash_sha1 = FileSystemUtils.hash_file(file, "sha1")
         B2S3Utils.upload_file(bucket, key, file, client, file_hash_sha1=file_hash_sha1)
 
-    click.echo(f"OK: backed up {len(files)} file(s) from '{library_dir}' to '{bucket}'")
+    click.echo(f"OK: backed up {len(files) - len(skipped)} file(s) from '{library_dir}' to '{bucket}'; skipped {len(skipped)} older than the cutoff")
 
 @cli.command()
 @click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
@@ -213,6 +232,9 @@ def checkFiles(library_dir: str, files_dir: str, strict: bool) -> None:
         raise ValueError("Library path cannot be a parent of files path.")
     if(files_dir in library_dir.parents):
         raise ValueError("Files path cannot be a parent of library path.")
+
+    duplicates = []
+    uniques = []
 
     lib = Library()
     try:
@@ -236,10 +258,17 @@ def checkFiles(library_dir: str, files_dir: str, strict: bool) -> None:
                         entryPath = candidate.path
                         break
 
-                if entryPath is not None: click.echo(f"File {file} is a duplicate of the library file {entryPath}")
+                if entryPath is not None: 
+                    click.echo(f"File {file} is a duplicate of the library file {entryPath}")
+                    duplicates.append(file)
+                else:
+                    click.echo(f"File {file} is not a duplicate of any library file")
+                    uniques.append(file)
     finally:
         lib.close()
-    print("Library closed successfully.")
+        print("Library closed successfully.")
+
+    print(f"{len(duplicates)} files duplicated. {len(uniques)} files unique.")
 
 @cli.command()
 @click.option("--library-dir", required=True, type=NEW_OR_EXISTING_DIR, help="Path to the library directory")

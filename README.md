@@ -12,6 +12,17 @@ Effects of this dogma
     - Structures without a root are not necessarily unique
 - A directory structure is converted into a tag structure with a single root
 
+## Usage
+
+Administration is done with two utilities:
+- The TagStudio GUI: Open your library and manipuilate tags manually
+- The TagStore CLI: Backup and bulk operations that aren't supported in TagStudio (at the time of writing)
+
+Ordinary users use the TagStore API:
+- Guests: Limited read-access
+- Viewers: Universal read-access
+- Editors: Upload access and universal read-access
+
 ## Staging
 
 Is it possible for a TagGraph to become out of sync with its library? Certainly. This is why I should set up strict operating procedures for how the Graph is created, updated, operated on, and destroyed.
