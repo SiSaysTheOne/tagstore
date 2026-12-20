@@ -245,44 +245,64 @@ async def read_current_user(user: UserInDB = Depends(get_current_active_user)) -
 async def list_users() -> list[UserOut]:
     return [_to_user_out(u) for u in _users_db.values()]
 
-@admin_router.post("/system/fs_status", response_model=FSStatus)
-async def system_fs_status() -> FSStatus:
-    # Implementation for fetching filesystem status
-    pass
+# @admin_router.post("/system/fs_status", response_model=FSStatus)
+# async def system_fs_status() -> FSStatus:
+#     # Implementation for fetching filesystem status
+#     pass
 
-@admin_router.post("/users/fs_status", response_model=list[FSStatus])
-async def users_fs_status() -> list[FSStatus]:
-    # Implementation for fetching filesystem status for all users
-    pass
+# @admin_router.post("/users/fs_status", response_model=list[FSStatus])
+# async def users_fs_status() -> list[FSStatus]:
+#     # Implementation for fetching filesystem status for all users
+#     pass
 
-@protected_router.post("/users/me/fs_status", response_model=FSStatus)
-async def user_fs_status(user: UserInDB = Depends(get_current_active_user)) -> FSStatus:
-    # Implementation for fetching user-specific filesystem status
-    pass
+# @protected_router.post("/users/me/fs_status", response_model=FSStatus)
+# async def user_fs_status(user: UserInDB = Depends(get_current_active_user)) -> FSStatus:
+#     # Implementation for fetching user-specific filesystem status
+#     pass
 
 @protected_router.post("/files/", response_model=FSStatus)
 async def download_file(file_ids: list[str]) -> StreamingResponse:
     # Implementation for downloading files
+
+    # Grab all entries for the file_ids list
+    # For each file, verify that it has the tag
+    # Filter out the unmatched file_ids
+    # Return the ZIP of all files that passed the filter
+
     pass
 
-@protected_router.post("/users/me/download_history", response_model=list[dict])
-async def download_history(user: UserInDB = Depends(get_current_active_user)) -> list[dict]:
-    # Implementation for fetching download history for a user
+# @protected_router.post("/users/me/download_history", response_model=list[dict])
+# async def download_history(user: UserInDB = Depends(get_current_active_user)) -> list[dict]:
+#     # Implementation for fetching download history for a user
+#     pass
+
+@admin_router.post("/upload/", response_model=FSStatus)
+async def upload_files() -> dict:
+    # Implementation
     pass
 
-@protected_router.post("/users/me/upload", response_model=FSStatus)
-async def upload_files(files: list[UploadFile], user: UserInDB = Depends(get_current_active_user)) -> dict:
-    # Implementation for uploading files
-    pass
+# @protected_router.post("/users/me/upload", response_model=FSStatus)
+# async def upload_files(files: list[UploadFile], user: UserInDB = Depends(get_current_active_user)) -> dict:
+#     # Implementation for uploading files
+#     pass
 
-@protected_router.post("/users/me/upload_history", response_model=list[UploadHistoryEntry])
-async def get_upload_history(user: UserInDB = Depends(get_current_active_user)) -> list[UploadHistoryEntry]:
-    # Implementation for fetching upload history for a user
-    pass
+# @protected_router.post("/users/me/upload_history", response_model=list[UploadHistoryEntry])
+# async def get_upload_history(user: UserInDB = Depends(get_current_active_user)) -> list[UploadHistoryEntry]:
+#     # Implementation for fetching upload history for a user
+#     pass
 
+
+# TOOD: Make the query functions in cli:main.py funciton wrappers around a query function(s) in LibraryUtils.py
 @protected_router.post("/files/query", response_model=list[str])
 async def query_files(user: UserInDB = Depends(get_current_active_user), query: str = "") -> list[str]:
     # Implementation for querying files to get file IDs
+
+    # `query` AND user is admin OR (username tag is username OR username tag is public)    
+
+    # if user: `query` and user tag exists and user tag matching username or user tag public
+    
+    # if public: `query`
+
     pass
 
 async def get_file_thumbnails(file_ids: list[str]) -> list[bytes]:
@@ -300,11 +320,6 @@ class FileMetadata(BaseModel):
 async def get_file_metadata(file_ids: list[str]) -> list[FileMetadata]:
     # Implementation for fetching metadata for given file IDs
     pass
-
-# TODO: 
-
-
-
 
 
 

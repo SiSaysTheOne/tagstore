@@ -23,6 +23,13 @@ Ordinary users use the TagStore API:
 - Viewers: Universal read-access
 - Editors: Upload access and universal read-access
 
+To protect the `.env` file with your bucket credentials:
+```bash
+# TODO: check/fix
+chmod 600 .env
+chown .env $service_user
+```
+
 ## Staging
 
 Is it possible for a TagGraph to become out of sync with its library? Certainly. This is why I should set up strict operating procedures for how the Graph is created, updated, operated on, and destroyed.
