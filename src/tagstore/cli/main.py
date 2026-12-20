@@ -4,6 +4,7 @@ from pathlib import Path
 from tagstore.lib.LibraryUtils import HashIndex, LibUtils, TagGraph, MergeResult
 from tagstore.lib.FileSystemUtils import FileSystemUtils
 from tagstore.lib import B2S3Utils
+from tagstudio.core.library.alchemy.enums import BrowsingState
 from tagstudio.core.library.alchemy.library import Library
 from tagstudio.core.constants import IGNORE_NAME, RESERVED_TAG_END, TS_FOLDER_NAME
 import filecmp
@@ -184,14 +185,12 @@ def backupLibrary(library_dir: str, override_existing: bool, clear_bucket: bool,
 
     client, bucket = _connect()
 
-    object_keys = B2S3Utils.list_object_keys(bucket, client)
+    object_keys = set(B2S3Utils.list_object_keys(bucket, client))
     if(clear_bucket):
         for key in object_keys:
             B2S3Utils.delete_object(bucket, key, client)
         click.echo(f"OK: cleared {len(object_keys)} object(s) from '{bucket}'")
         object_keys = []
-    elif(object_keys and not override_existing):
-        raise FileExistsError(f"Bucket '{bucket}' is not empty. Use --override-existing to override.")
 
     # Push local library to the cloud bucket
     thumbs_dir = library_dir / ".TagStudio" / "thumbs"
@@ -199,12 +198,18 @@ def backupLibrary(library_dir: str, override_existing: bool, clear_bucket: bool,
         file for file in library_dir.rglob("*")
         if file.is_file() and not file.is_relative_to(thumbs_dir)  
     ]
+
     skipped: list[Path] = []
     for file in files:
         key = file.relative_to(library_dir).as_posix()
         file_datetime = datetime.fromtimestamp(file.stat().st_mtime)
-        if time_cutoff is not None and file_datetime < time_cutoff:
+        is_db_file = ".TagStudio" in file.relative_to(library_dir).parts
+        if not is_db_file and time_cutoff is not None and file_datetime < time_cutoff:
             print(f"skipping file {key}: last modified {file_datetime:%Y-%m-%d %H:%M:%S}, before the cutoff")
+            skipped.append(file)
+            continue
+        if not is_db_file and not override_existing and key in object_keys:
+            print(f"skipping file {key}: file already exists in the backup")
             skipped.append(file)
             continue
         print(f"uploading file {key}")
@@ -212,13 +217,15 @@ def backupLibrary(library_dir: str, override_existing: bool, clear_bucket: bool,
         file_hash_sha1 = FileSystemUtils.hash_file(file, "sha1")
         B2S3Utils.upload_file(bucket, key, file, client, file_hash_sha1=file_hash_sha1)
 
-    click.echo(f"OK: backed up {len(files) - len(skipped)} file(s) from '{library_dir}' to '{bucket}'; skipped {len(skipped)} older than the cutoff")
+    click.echo(f"OK: backed up {len(files) - len(skipped)} file(s) from '{library_dir}' to '{bucket}'; skipped {len(skipped)}")
 
 @cli.command()
 @click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
 @click.option("--files-dir", required=True, type=EXISTING_DIR, help="Path to the files directory")
 @click.option("--strict", is_flag=True, default=False, help="Check file contents, not just hashes")
-def checkFiles(library_dir: str, files_dir: str, strict: bool) -> None:
+@click.option("--duplicates-file", default=None, type=NonEmptyPath(dir_okay=False, resolve_path=True), help="Write the paths of files already in the library to this file, one per line (overwritten)")
+@click.option("--uniques-file", default=None, type=NonEmptyPath(dir_okay=False, resolve_path=True), help="Write the paths of files not in the library to this file, one per line (overwritten)")
+def checkFiles(library_dir: str, files_dir: str, strict: bool, duplicates_file: str | None, uniques_file: str | None) -> None:
     library_dir: Path = Path(library_dir)
     files_dir: Path = Path(files_dir)
 
@@ -269,6 +276,17 @@ def checkFiles(library_dir: str, files_dir: str, strict: bool) -> None:
         print("Library closed successfully.")
 
     print(f"{len(duplicates)} files duplicated. {len(uniques)} files unique.")
+
+    # Written only once every file has been checked, so a failed run leaves the previous lists in place
+    for output, paths in ((duplicates_file, duplicates), (uniques_file, uniques)):
+        if output is None:
+            continue
+        output = Path(output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("w") as f:
+            for path in paths:
+                f.write(f"{path}\n")
+        click.echo(f"OK: wrote {len(paths)} path(s) to '{output}'")
 
 @cli.command()
 @click.option("--library-dir", required=True, type=NEW_OR_EXISTING_DIR, help="Path to the library directory")
@@ -409,6 +427,144 @@ def listAllTags(library_dir: str) -> None:
             click.echo(f"{tag.name}: {tag.id}")
     finally:
         lib.close()
+
+@cli.command()
+@click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
+@click.option("--query", required=True, type=NonEmptyText(), help="TagStudio search query, as typed in TagStudio's search bar (e.g. 'Photos and not 2024')")
+@click.option("--output", required=True, type=NonEmptyPath(dir_okay=False, resolve_path=True), help="File of entry IDs, one per line; IDs already in it are kept")
+@click.option("--include-hidden", is_flag=True, default=False, help="Also match entries with a hidden tag (TagStudio leaves them out by default)")
+def searchEntries(library_dir: str, query: str, output: str, include_hidden: bool) -> None:
+    """Add the IDs of every entry matching a TagStudio search to a file of entry IDs (the format exportentries reads)."""
+    library_dir = Path(library_dir)
+    output = Path(output)
+    if(not (library_dir / ".TagStudio" / "ts_library.sqlite").is_file()):
+        raise FileNotFoundError(f"Not a TagStudio library (no .TagStudio/ts_library.sqlite): {library_dir}")
+
+    # Read the existing IDs first, so a malformed file is reported before the library is searched
+    entry_ids: set[int] = set()
+    if output.exists():
+        for line_number, line in enumerate(output.read_text().splitlines(), start=1):
+            line = line.strip()
+            if not line:
+                continue
+            if not line.isdigit():
+                raise ValueError(f"{output}, line {line_number}: not an entry ID: '{line}'")
+            entry_ids.add(int(line))
+    existing_count = len(entry_ids)
+
+    lib = Library()
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
+        search = BrowsingState.from_search_query(query)
+        search.show_hidden_entries = include_hidden
+        # page_size=None returns every match instead of one page
+        result = lib.search_library(search, page_size=None)
+    finally:
+        lib.close()
+
+    entry_ids.update(result.ids)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w") as f:
+        for entry_id in sorted(entry_ids):
+            f.write(f"{entry_id}\n")
+
+    click.echo(
+        f"OK: {len(result.ids)} entries match '{query}'; {len(entry_ids) - existing_count} new. "
+        f"'{output}' now lists {len(entry_ids)} entries."
+    )
+
+@cli.command()
+@click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
+@click.option("--entry-ids-file", required=True, type=EXISTING_FILE, help="File of entry IDs, one per line; rewritten in place")
+def cleanEntryIds(library_dir: str, entry_ids_file: str) -> None:
+    """
+    Clean a file of entry IDs: drop lines that are not IDs, repeated IDs, and IDs of entries not in the library.
+
+    The file is rewritten sorted, one ID per line. Every dropped line is printed.
+    """
+    library_dir = Path(library_dir)
+    entry_ids_file = Path(entry_ids_file)
+    if(not (library_dir / ".TagStudio" / "ts_library.sqlite").is_file()):
+        raise FileNotFoundError(f"Not a TagStudio library (no .TagStudio/ts_library.sqlite): {library_dir}")
+
+    entry_ids: set[int] = set()
+    not_ids = 0
+    for line_number, line in enumerate(entry_ids_file.read_text().splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        if not line.isdigit():
+            click.echo(f"dropped line {line_number}: not an entry ID: '{line}'")
+            not_ids += 1
+            continue
+        entry_ids.add(int(line))
+
+    lib = Library()
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
+        existing_ids = LibUtils.get_existingEntryIds(lib, entry_ids)
+    finally:
+        lib.close()
+
+    for entry_id in sorted(entry_ids - existing_ids):
+        click.echo(f"dropped entry ID {entry_id}: not in the library")
+
+    with entry_ids_file.open("w") as f:
+        for entry_id in sorted(existing_ids):
+            f.write(f"{entry_id}\n")
+
+    click.echo(
+        f"OK: '{entry_ids_file}' now lists {len(existing_ids)} entries; dropped {len(entry_ids - existing_ids)} not in the library "
+        f"and {not_ids} lines that were not IDs."
+    )
+
+@cli.command()
+@click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")
+@click.option("--entry-ids-file", required=True, type=EXISTING_FILE, help="File with one entry ID per line; blank lines are ignored")
+@click.option("--output", required=True, type=NonEmptyPath(dir_okay=False, resolve_path=True), help="ZIP file to write")
+@click.option("--override-existing", is_flag=True, default=False, help="Overwrite the ZIP file if it already exists")
+def exportEntries(library_dir: str, entry_ids_file: str, output: str, override_existing: bool) -> None:
+    """
+    Export entries' files to a ZIP file, named by their "name" field, with a manifest.json of their tags and fields.
+
+    Nothing is written if any entry is missing, has no file, or would share a name with another in the ZIP.
+    """
+    library_dir = Path(library_dir)
+    output = Path(output)
+    if(not (library_dir / ".TagStudio" / "ts_library.sqlite").is_file()):
+        raise FileNotFoundError(f"Not a TagStudio library (no .TagStudio/ts_library.sqlite): {library_dir}")
+    if(output.exists() and not override_existing):
+        raise FileExistsError(f"Output file already exists: {output}. Use --override-existing to overwrite it.")
+    if(output.is_relative_to(library_dir)):
+        raise ValueError("Output file cannot be inside the library.")
+
+    # Read the IDs in file order; an ID listed twice is exported once
+    entry_ids: list[int] = []
+    for line_number, line in enumerate(Path(entry_ids_file).read_text().splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        if not line.isdigit():
+            raise ValueError(f"{entry_ids_file}, line {line_number}: not an entry ID: '{line}'")
+        if int(line) not in entry_ids:
+            entry_ids.append(int(line))
+    if not entry_ids:
+        raise ValueError(f"No entry IDs in {entry_ids_file}.")
+
+    lib = Library()
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
+        exported = LibUtils.export_entries(TagGraph.from_library(lib), entry_ids, output)
+    finally:
+        lib.close()
+
+    click.echo(f"OK: exported {exported} entries from '{library_dir}' to '{output}'")
 
 @cli.command()
 @click.option("--library-dir", required=True, type=EXISTING_DIR, help="Path to the library directory")

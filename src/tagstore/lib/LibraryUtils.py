@@ -1,7 +1,9 @@
 from pathlib import Path
 from dataclasses import dataclass, field
 import filecmp
+import json
 import shutil
+import zipfile
 import rustworkx as rx
 from rustworkx.visualization import graphviz_draw
 import b2sdk.v2 as b2
@@ -163,6 +165,23 @@ class TagGraph:
         for node in rx.descendants(self.graph, graph_id):
             descendants.append(self.graph[node].id)
         return descendants
+
+    def get_tagPaths(self, tag_id: int) -> list[str]:
+        """
+        Get every path from a root down to the given tag, as "Root > ... > Tag", sorted.
+
+        A tag with several parents has one path per parent chain.
+        """
+        name: str = self.get_tag(tag_id).name
+        parents: list[int] = self.get_parents(tag_id)
+        if not parents:
+            return [name]
+        paths: list[str] = []
+        for parent_id in parents:
+            for parent_path in self.get_tagPaths(parent_id):
+                paths.append(f"{parent_path} > {name}")
+        paths.sort()
+        return paths
 
     def get_dirtyTags(self) -> DirtyTags:
         """List every place this graph violates parent-, child-, or root-uniqueness."""
@@ -577,6 +596,89 @@ class LibUtils:
             if field.name == field_name:
                 values.append(field.value)
         return values
+
+    @staticmethod
+    def export_entries(tagGraph: TagGraph, entry_ids: list[int], output: Path) -> int:
+        """
+        Write the files of `entry_ids` to the ZIP file `output`, with a manifest.json of each entry's tags and fields.
+
+        Each file is named from its entry's "name" field plus the library file's suffix.
+        Nothing is written if an entry is missing, has no single name, has no file on disk, or would share a name in the ZIP.
+        Returns the number of files written.
+        """
+        lib = tagGraph.get_library()
+
+        # Check every entry before writing, so a bad entry leaves no partial ZIP behind
+        manifest_entries: list[dict] = []
+        map_archiveNameToEntryId: dict[str, int] = {}
+        map_archiveNameToSource: dict[str, Path] = {}
+        problems: list[str] = []
+        found_ids: set[int] = set()
+        for entry in lib.get_entries_full(entry_ids):
+            found_ids.add(entry.id)
+            source = lib.library_dir / entry.path
+            names = set(LibUtils.get_fieldValues(entry, "name"))
+            if len(names) != 1:
+                problems.append(f"entry {entry.id} ({entry.path}) has {len(names)} distinct name fields: {sorted(names)}")
+                continue
+            if not source.is_file():
+                problems.append(f"entry {entry.id} has no file on disk: {source}")
+                continue
+            archive_name = f"{names.pop()}{entry.path.suffix}"
+            if archive_name in map_archiveNameToEntryId:
+                problems.append(f"entries {map_archiveNameToEntryId[archive_name]} and {entry.id} would both be exported as '{archive_name}'")
+                continue
+            map_archiveNameToEntryId[archive_name] = entry.id
+            map_archiveNameToSource[archive_name] = source
+
+            tags: list[str] = []
+            for tag in entry.tags:
+                if tag.id <= RESERVED_TAG_END:
+                    tags.append(tag.name)
+                else:
+                    tags.extend(tagGraph.get_tagPaths(tag.id))
+            fields: list[dict] = []
+            for field in entry.fields:
+                fields.append({"name": field.name, "type": field.class_name, "value": field.value})
+            manifest_entries.append({
+                "file": archive_name,
+                "entry_id": entry.id,
+                "library_path": entry.path.as_posix(),
+                "tags": sorted(tags),
+                "fields": fields,
+            })
+        for entry_id in entry_ids:
+            if entry_id not in found_ids:
+                problems.append(f"entry {entry_id} does not exist in the library")
+        if problems:
+            raise ValueError("Nothing exported:\n  " + "\n  ".join(problems))
+
+        manifest_entries.sort(key=lambda manifest_entry: manifest_entry["entry_id"])
+        manifest = {
+            "library": str(lib.library_dir),
+            "exported": dt.now().isoformat(timespec="seconds"),
+            "entries": manifest_entries,
+        }
+
+        # Written to a temporary file and renamed, so a failed export never leaves a truncated ZIP at `output`
+        output.parent.mkdir(parents=True, exist_ok=True)
+        partial = output.with_name(output.name + ".partial")
+        try:
+            with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for manifest_entry in manifest_entries:
+                    archive_name = manifest_entry["file"]
+                    archive.write(map_archiveNameToSource[archive_name], arcname=archive_name)
+                archive.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+            partial.replace(output)
+        finally:
+            partial.unlink(missing_ok=True)
+        return len(manifest_entries)
+
+    @staticmethod
+    def get_existingEntryIds(lib: Library, entry_ids: set[int]) -> set[int]:
+        """Get the ids among `entry_ids` that belong to an entry in the library. Unlike Library.get_entries(), missing ids are not an error."""
+        with Session(lib.engine) as session:
+            return set(session.scalars(select(Entry.id).where(Entry.id.in_(entry_ids))))
 
     @staticmethod
     def get_taggedEntryIds(lib: Library, tag_ids: list[int]) -> list[int]:

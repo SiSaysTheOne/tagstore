@@ -20,6 +20,8 @@ Users live in an in-memory dict for now (``_users_db``) - swap ``get_user``/
 without touching any of the auth machinery below.
 """
 
+# TODO: import library_dir path from a .env file
+
 # TODO: Assume a single filepool for now, but eventually there can be multiple.
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Annotated
 from pydantic_settings import BaseSettings, SettingsConfigDict
+import tempfile
 
 # TODO: Declare Pydantic models with Annotated ??
 
@@ -261,13 +264,41 @@ async def list_users() -> list[UserOut]:
 #     pass
 
 @protected_router.post("/files/", response_model=FSStatus)
-async def download_file(file_ids: list[str]) -> StreamingResponse:
+async def download_files(entry_ids: list[str]) -> StreamingResponse:
     # Implementation for downloading files
+<<<<<<< HEAD
 
     # Grab all entries for the file_ids list
     # For each file, verify that it has the tag
     # Filter out the unmatched file_ids
     # Return the ZIP of all files that passed the filter
+=======
+    # Does something similar to exportEntries form the CLI
+
+    # TODO: use scarlette backgorund task to delete the temp file
+
+    entry_ids: set[int] = set(entry_ids)
+    
+    lib = Library()
+    try:
+        status = lib.open_library(library_dir)
+        if not status.success:
+            raise RuntimeError(f"Failed to open library: {status.message}")
+        with tempfile.TemporaryFile(dir="/tmp/") as output:
+            exported = LibUtils.export_entries(TagGraph.from_library(lib), entry_ids, output)
+    finally:
+        lib.close()
+
+    def iterfile():
+        with open(output, 'r') as f:
+            CHUNK_SIZE = 1024*1024
+            while chunk := f.read(CHUNK_SIZE):
+                yield chunk
+
+    # send the files over streaming response
+    headers = {'Content-Disposition': 'attachment; filename="large_file.tar"'}
+    return StreamingResponse(iterfile(), headers=headers, media_type='application/x-tar')
+>>>>>>> a313b7f02524d1824b22c3d7d0cd36ea1f61e32c
 
     pass
 
