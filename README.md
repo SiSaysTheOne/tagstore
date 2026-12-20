@@ -32,3 +32,7 @@ Is it possible for a TagGraph to become out of sync with its library? Certainly.
 - 
 
 - Files that compose a library: (flat file system, .TagStudio/ts_library.sqlite, and .TagStudio/ts_ignore)
+
+# Personal deployment
+
+Geological redundancy handled by B2 Backblaze. Working file system is local to my personal PC. 
